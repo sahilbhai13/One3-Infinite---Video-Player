@@ -4,7 +4,7 @@ Developer: **One3 Infinite Studio**
 Android video and audio player (Kotlin, Media3/ExoPlayer + FFmpeg decoders) with liquid-glass style UI.
 
 ## Features
-Library (videos/audio), swipe seek, brightness and volume gestures, double-tap seek, pinch zoom, aspect modes, subtitles (SRT/ASS/VTT) and track selection, equalizer, reverb, bass boost, surround widening, picture controls, speed, sleep timer, lock, PiP, resume playback, network stream URL.
+Library (videos, folders, audio), swipe seek, brightness and volume gestures, double-tap seek, pinch zoom, aspect modes, subtitles (SRT/ASS/VTT) and track selection, equalizer, reverb, bass boost, surround widening, picture controls, speed, sleep timer, lock, PiP, resume playback, network stream URL.
 
 ## Version
 Edit `version.properties` (major/minor). The patch number increases automatically on every push to `main`.

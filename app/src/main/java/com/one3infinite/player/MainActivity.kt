@@ -19,6 +19,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.PresetReverb
@@ -45,12 +47,12 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerControlView
 import androidx.media3.ui.SubtitleView
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import java.util.concurrent.Executors
 
 data class Media(val uri: Uri, val title: String, val dur: Long, val sub: String)
+data class Folder(val key: String, val name: String, val count: Int, val thumb: Uri)
 
 class MainActivity : Activity() {
     private var player: ExoPlayer? = null
@@ -62,13 +64,20 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var libLayer: LinearLayout
     private lateinit var listView: ListView
+    private lateinit var gridView: GridView
     private lateinit var emptyView: TextView
+    private lateinit var backBtn: TextView
     private lateinit var tabVideo: TextView
+    private lateinit var tabFolder: TextView
     private lateinit var tabAudio: TextView
     private lateinit var playerLayer: FrameLayout
     private lateinit var tv: TextureView
     private lateinit var subs: SubtitleView
-    private lateinit var controls: PlayerControlView
+    private lateinit var ctl: LinearLayout
+    private lateinit var seek: SeekBar
+    private lateinit var posTv: TextView
+    private lateinit var durTv: TextView
+    private lateinit var playBtn: ImageButton
     private lateinit var topBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var osd: TextView
@@ -76,8 +85,13 @@ class MainActivity : Activity() {
     private lateinit var gd: GestureDetector
     private lateinit var sgd: ScaleGestureDetector
 
+    private var allItems: List<Media> = emptyList()
     private var items: List<Media> = emptyList()
-    private var showVideo = true
+    private var folders: List<Folder> = emptyList()
+    private var queue: List<Media> = emptyList()
+    private var queueIdx = -1
+    private var tab = 0            // 0 videos, 1 folders, 2 audio
+    private var folder: String? = null
     private var currentUri: Uri? = null
 
     private var eq: Equalizer? = null
@@ -96,12 +110,17 @@ class MainActivity : Activity() {
     private var aspectMode = 0
     private var zoom = 1f
     private var locked = false
+    private var dragging = false
     private var gMode = 0
     private var gStart = 0L
     private var gTarget = 0L
     private var volAcc = 0f
     private val hideOsd = Runnable { osd.visibility = View.GONE }
+    private val hideUi = Runnable { if (!dragging && player?.playWhenReady == true) setUiVisible(false) }
     private val sleepRun = Runnable { player?.pause(); toast("Sleep timer: paused") }
+    private val ticker = object : Runnable {
+        override fun run() { updateProgress(); handler.postDelayed(this, 500) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -122,7 +141,12 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         val d = intent?.data
-        if (intent?.action == Intent.ACTION_VIEW && d != null) play(d, null)
+        if (intent?.action == Intent.ACTION_VIEW && d != null) { queue = emptyList(); play(d, null) }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersive()
     }
 
     // ---------- Library ----------
@@ -151,35 +175,61 @@ class MainActivity : Activity() {
             text = "Video Player  v${BuildConfig.VERSION_NAME}"; setTextColor(0xCCFFFFFF.toInt()); textSize = 12f
             setPadding(dp(20), 0, dp(20), dp(10))
         })
-        val row = LinearLayout(this).apply { setPadding(dp(12), 0, dp(12), dp(10)) }
-        tabVideo = pill("Videos") { showVideo = true; loadLibrary() }
-        tabAudio = pill("Audio") { showVideo = false; loadLibrary() }
-        row.addView(tabVideo, pillLp()); row.addView(tabAudio, pillLp())
+        val row = LinearLayout(this).apply { setPadding(dp(10), 0, dp(10), dp(10)) }
+        tabVideo = pill("Videos") { tab = 0; folder = null; loadLibrary() }
+        tabFolder = pill("Folders") { tab = 1; folder = null; loadLibrary() }
+        tabAudio = pill("Audio") { tab = 2; folder = null; loadLibrary() }
+        row.addView(tabVideo, pillLp()); row.addView(tabFolder, pillLp()); row.addView(tabAudio, pillLp())
         row.addView(pill("Open") { openPicker(1) }, pillLp())
         row.addView(pill("Stream") { askUrl() }, pillLp())
         libLayer.addView(row)
+
+        backBtn = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 14f; background = glass(20); visibility = View.GONE
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setOnClickListener { folder = null; refreshView() }
+        }
+        libLayer.addView(backBtn, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(12), 0, 0, dp(8)) })
+
         emptyView = TextView(this).apply {
             text = "No media found.\nAllow storage access, or tap Open to pick a file."
             setTextColor(0xCCFFFFFF.toInt()); gravity = Gravity.CENTER; setPadding(dp(20), dp(40), dp(20), 0)
             visibility = View.GONE
         }
         libLayer.addView(emptyView)
+
+        gridView = GridView(this).apply {
+            numColumns = 2; horizontalSpacing = dp(10); verticalSpacing = dp(10)
+            setPadding(dp(12), 0, dp(12), dp(12)); clipToPadding = false
+            selector = ColorDrawable(0); cacheColorHint = 0
+            adapter = FolderAdapter()
+            visibility = View.GONE
+            setOnItemClickListener { _, _, pos, _ -> folders.getOrNull(pos)?.let { folder = it.key; refreshView() } }
+        }
+        libLayer.addView(gridView, LinearLayout.LayoutParams(-1, 0, 1f))
+
         listView = ListView(this).apply {
             divider = ColorDrawable(0); dividerHeight = dp(8)
             setPadding(dp(12), 0, dp(12), dp(12)); clipToPadding = false
             selector = ColorDrawable(0); cacheColorHint = 0
             adapter = MediaAdapter()
-            setOnItemClickListener { _, _, pos, _ -> items.getOrNull(pos)?.let { play(it.uri, it.title) } }
+            setOnItemClickListener { _, _, pos, _ ->
+                items.getOrNull(pos)?.let { queue = items; queueIdx = pos; play(it.uri, it.title) }
+            }
         }
         libLayer.addView(listView, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(libLayer, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun updateTabs() { tabVideo.alpha = if (showVideo) 1f else 0.55f; tabAudio.alpha = if (showVideo) 0.55f else 1f }
+    private fun updateTabs() {
+        tabVideo.alpha = if (tab == 0) 1f else 0.55f
+        tabFolder.alpha = if (tab == 1) 1f else 0.55f
+        tabAudio.alpha = if (tab == 2) 1f else 0.55f
+    }
 
     private fun loadLibrary() {
         updateTabs()
-        val video = showVideo
+        val video = tab != 2
         pool.execute {
             val list = ArrayList<Media>()
             try {
@@ -191,12 +241,28 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (_: Exception) { }
-            runOnUiThread {
-                items = list
-                (listView.adapter as BaseAdapter).notifyDataSetChanged()
-                emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-            }
+            runOnUiThread { allItems = list; refreshView() }
         }
+    }
+
+    private fun refreshView() {
+        val f = folder
+        val foldersMode = tab == 1 && f == null
+        if (foldersMode) {
+            folders = allItems.groupBy { it.sub }
+                .map { (k, v) -> Folder(k, if (k.isEmpty()) "Unknown" else k, v.size, v.first().uri) }
+                .sortedBy { it.name.lowercase() }
+            (gridView.adapter as BaseAdapter).notifyDataSetChanged()
+        } else {
+            items = if (tab == 1) allItems.filter { it.sub == f } else allItems
+            (listView.adapter as BaseAdapter).notifyDataSetChanged()
+        }
+        gridView.visibility = if (foldersMode) View.VISIBLE else View.GONE
+        listView.visibility = if (foldersMode) View.GONE else View.VISIBLE
+        backBtn.visibility = if (tab == 1 && f != null) View.VISIBLE else View.GONE
+        if (f != null) backBtn.text = "<   ${if (f.isEmpty()) "Unknown" else f}"
+        val n = if (foldersMode) folders.size else items.size
+        emptyView.visibility = if (n == 0) View.VISIBLE else View.GONE
     }
 
     private inner class MediaAdapter : BaseAdapter() {
@@ -214,20 +280,43 @@ class MainActivity : Activity() {
             (col.getChildAt(1) as TextView).text = "${m.sub}  ${fmt(m.dur)}$pct"
             iv.tag = m.uri
             iv.setImageBitmap(null)
-            loadThumb(m, iv)
+            loadThumb(m.uri, iv)
             return row
         }
+    }
+
+    private inner class FolderAdapter : BaseAdapter() {
+        override fun getCount() = folders.size
+        override fun getItem(position: Int) = folders[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val f = folders[position]
+            val tile = (convertView as? LinearLayout) ?: buildTile()
+            val iv = tile.getChildAt(0) as ImageView
+            (tile.getChildAt(1) as TextView).text = f.name
+            (tile.getChildAt(2) as TextView).text = "${f.count} videos"
+            iv.tag = f.thumb
+            iv.setImageBitmap(null)
+            loadThumb(f.thumb, iv)
+            return tile
+        }
+    }
+
+    private fun roundBg() = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x44000000) }
+
+    private fun buildTile(): LinearLayout {
+        val tile = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(10)); background = glass(20) }
+        tile.addView(ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }, LinearLayout.LayoutParams(-1, dp(96)))
+        tile.addView(TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(4), dp(8), dp(4), 0) })
+        tile.addView(TextView(this).apply { setTextColor(0xCCFFFFFF.toInt()); textSize = 11f; setPadding(dp(4), dp(2), dp(4), 0) })
+        return tile
     }
 
     private fun buildRow(): LinearLayout {
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(8), dp(12), dp(8)); background = glass(20)
         }
-        val iv = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x44000000) }
-            clipToOutline = true
-        }
+        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }
         row.addView(iv, LinearLayout.LayoutParams(dp(104), dp(60)))
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
         col.addView(TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
@@ -236,16 +325,28 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun loadThumb(m: Media, iv: ImageView) {
-        val key = m.uri.toString()
+    private fun loadThumb(uri: Uri, iv: ImageView) {
+        val key = uri.toString()
         thumbs.get(key)?.let { iv.setImageBitmap(it); return }
-        if (Build.VERSION.SDK_INT < 29) return
         pool.execute {
-            try {
-                val b = contentResolver.loadThumbnail(m.uri, Size(240, 140), null)
-                thumbs.put(key, b)
-                runOnUiThread { if (iv.tag == m.uri) iv.setImageBitmap(b) }
-            } catch (_: Exception) { }
+            var b: Bitmap? = null
+            if (Build.VERSION.SDK_INT >= 29) {
+                try { b = contentResolver.loadThumbnail(uri, Size(240, 140), null) } catch (_: Exception) { }
+            }
+            if (b == null) {
+                try {
+                    val r = MediaMetadataRetriever()
+                    r.setDataSource(this, uri)
+                    val f = r.getFrameAtTime(2_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    r.release()
+                    if (f != null) b = ThumbnailUtils.extractThumbnail(f, 240, 140)
+                } catch (_: Exception) { }
+            }
+            val bm = b
+            if (bm != null) {
+                thumbs.put(key, bm)
+                runOnUiThread { if (iv.tag == uri) iv.setImageBitmap(bm) }
+            }
         }
     }
 
@@ -254,11 +355,11 @@ class MainActivity : Activity() {
         val box = column(); box.addView(et)
         glassDialog(AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Play network stream").setView(box)
-            .setPositiveButton("Play") { _, _ -> val u = et.text.toString().trim(); if (u.isNotEmpty()) play(Uri.parse(u), u) }
+            .setPositiveButton("Play") { _, _ -> val u = et.text.toString().trim(); if (u.isNotEmpty()) { queue = emptyList(); play(Uri.parse(u), u) } }
             .setNegativeButton("Cancel", null))
     }
 
-    // ---------- Player ----------
+    // ---------- Player UI ----------
     private fun buildPlayer() {
         playerLayer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); visibility = View.GONE }
         tv = TextureView(this)
@@ -266,9 +367,45 @@ class MainActivity : Activity() {
         subs = SubtitleView(this)
         playerLayer.addView(subs, FrameLayout.LayoutParams(-1, -1))
 
-        controls = PlayerControlView(this)
-        controls.background = glass(28)
-        playerLayer.addView(controls, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(14)) })
+        // bottom glass controls: time, seek bar, prev / -10s / play / +10s / next
+        ctl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = glass(28); setPadding(dp(16), dp(12), dp(16), dp(10)) }
+        posTv = TextView(this).apply { text = "0:00"; setTextColor(Color.WHITE); textSize = 12f }
+        durTv = TextView(this).apply { text = "0:00"; setTextColor(Color.WHITE); textSize = 12f }
+        seek = SeekBar(this).apply {
+            max = 1000
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) { val d = player?.duration ?: 0L; if (d > 0) posTv.text = fmt(d * p / 1000) }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) { dragging = true; handler.removeCallbacks(hideUi) }
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    dragging = false
+                    val d = player?.duration ?: 0L
+                    if (d > 0) player?.seekTo(d * (s?.progress ?: 0) / 1000)
+                    scheduleHide()
+                }
+            })
+        }
+        val timeRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        timeRow.addView(posTv)
+        timeRow.addView(seek, LinearLayout.LayoutParams(0, -2, 1f))
+        timeRow.addView(durTv)
+        ctl.addView(timeRow)
+        val btnRow = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        btnRow.addView(iconBtn(android.R.drawable.ic_media_previous) { playRelative(-1) })
+        btnRow.addView(iconBtn(android.R.drawable.ic_media_rew) { seekBy(-10000L) })
+        playBtn = iconBtn(android.R.drawable.ic_media_play) {
+            player?.let {
+                if (it.playWhenReady && it.playbackState != Player.STATE_ENDED) it.pause()
+                else { if (it.playbackState == Player.STATE_ENDED) it.seekTo(0); it.play() }
+            }
+        }
+        playBtn.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x55FFFFFF) }
+        btnRow.addView(playBtn, LinearLayout.LayoutParams(dp(64), dp(64)).apply { setMargins(dp(8), 0, dp(8), 0) })
+        btnRow.addView(iconBtn(android.R.drawable.ic_media_ff) { seekBy(10000L) })
+        btnRow.addView(iconBtn(android.R.drawable.ic_media_next) { playRelative(1) })
+        ctl.addView(btnRow)
+        playerLayer.addView(ctl, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(20)) })
 
         topBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(22); setPadding(dp(4), dp(2), dp(4), dp(2)) }
         topBar.addView(label("<") { backToLibrary() })
@@ -289,12 +426,10 @@ class MainActivity : Activity() {
         unlockBtn = TextView(this).apply {
             text = "Unlock"; setTextColor(Color.WHITE); background = glass(22)
             setPadding(dp(20), dp(10), dp(20), dp(10)); visibility = View.GONE
-            setOnClickListener { locked = false; visibility = View.GONE; controls.show(); toast("Unlocked") }
+            setOnClickListener { locked = false; visibility = View.GONE; setUiVisible(true); toast("Unlocked") }
         }
         playerLayer.addView(unlockBtn, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(40), dp(16), 0) })
         root.addView(playerLayer, FrameLayout.LayoutParams(-1, -1))
-
-        controls.addVisibilityListener { v -> topBar.visibility = if (locked) View.GONE else v }
 
         sgd = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -310,7 +445,7 @@ class MainActivity : Activity() {
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (locked) { unlockBtn.visibility = View.VISIBLE; return true }
-                if (controls.visibility == View.VISIBLE) controls.hide() else controls.show()
+                setUiVisible(ctl.visibility != View.VISIBLE)
                 return true
             }
 
@@ -374,6 +509,46 @@ class MainActivity : Activity() {
         playerLayer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo() }
     }
 
+    private fun iconBtn(res: Int, onClick: () -> Unit) = ImageButton(this).apply {
+        setImageResource(res); setBackgroundColor(0)
+        setPadding(dp(14), dp(14), dp(14), dp(14))
+        setOnClickListener { onClick(); scheduleHide() }
+    }
+
+    private fun setUiVisible(on: Boolean) {
+        val show = on && !locked
+        ctl.visibility = if (show) View.VISIBLE else View.GONE
+        topBar.visibility = if (show) View.VISIBLE else View.GONE
+        handler.removeCallbacks(hideUi)
+        if (show) scheduleHide()
+    }
+
+    private fun scheduleHide() { handler.removeCallbacks(hideUi); handler.postDelayed(hideUi, 4000) }
+
+    private fun updateProgress() {
+        val p = player ?: return
+        val dur = p.duration
+        if (!dragging) {
+            if (dur > 0) seek.progress = (p.currentPosition * 1000 / dur).toInt()
+            posTv.text = fmt(p.currentPosition)
+        }
+        durTv.text = if (dur > 0) fmt(dur) else "--:--"
+        val playing = p.playWhenReady && p.playbackState != Player.STATE_ENDED
+        playBtn.setImageResource(if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyImmersive() {
+        window.decorView.systemUiVisibility = if (playerLayer.visibility == View.VISIBLE)
+            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        else 0
+    }
+
+    private fun afterDialog() {
+        if (playerLayer.visibility == View.VISIBLE) { setUiVisible(false); applyImmersive() }
+    }
+
+    // ---------- Player ----------
     private fun initPlayer() {
         val rf = NextRenderersFactory(applicationContext)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -387,8 +562,12 @@ class MainActivity : Activity() {
             override fun onAudioSessionIdChanged(audioSessionId: Int) { setupEffects(audioSessionId) }
             override fun onCues(cueGroup: CueGroup) { subs.setCues(cueGroup.cues) }
             override fun onPlayerError(error: PlaybackException) { toast("Cannot play: ${error.errorCodeName}") }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) {
+                    if (queueIdx + 1 in queue.indices) playRelative(1) else setUiVisible(true)
+                }
+            }
         })
-        controls.player = p
         player = p
     }
 
@@ -405,19 +584,28 @@ class MainActivity : Activity() {
         if (p.audioSessionId != 0) setupEffects(p.audioSessionId)
     }
 
+    private fun playRelative(d: Int) {
+        val i = queueIdx + d
+        if (i in queue.indices) { queueIdx = i; play(queue[i].uri, queue[i].title) } else toast("No more items")
+    }
+
     private fun showPlayer(on: Boolean) {
         playerLayer.visibility = if (on) View.VISIBLE else View.GONE
         libLayer.visibility = if (on) View.GONE else View.VISIBLE
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = if (on)
-            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-        else 0
-        if (on) { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); controls.show() }
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        handler.removeCallbacks(ticker)
+        if (on) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            handler.post(ticker)
+            setUiVisible(true)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            handler.removeCallbacks(hideUi)
+        }
+        applyImmersive()
     }
 
     private fun backToLibrary() {
-        savePos(); player?.pause(); showPlayer(false); locked = false
+        savePos(); player?.pause(); locked = false; showPlayer(false)
         if (hasPerm()) loadLibrary()
     }
 
@@ -443,12 +631,14 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val u = data?.data
         if (resultCode != RESULT_OK || u == null) return
-        if (requestCode == 1) play(u, null) else if (requestCode == 2) loadSubtitle(u)
+        if (requestCode == 1) { queue = emptyList(); play(u, null) } else if (requestCode == 2) loadSubtitle(u)
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (playerLayer.visibility == View.VISIBLE) backToLibrary() else super.onBackPressed()
+        if (playerLayer.visibility == View.VISIBLE) backToLibrary()
+        else if (tab == 1 && folder != null) { folder = null; refreshView() }
+        else super.onBackPressed()
     }
 
     override fun onUserLeaveHint() {
@@ -460,7 +650,7 @@ class MainActivity : Activity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        if (isInPictureInPictureMode) { controls.hide(); topBar.visibility = View.GONE }
+        if (isInPictureInPictureMode) setUiVisible(false)
     }
 
     private fun seekBy(ms: Long) {
@@ -489,6 +679,7 @@ class MainActivity : Activity() {
         aspectMode = (aspectMode + 1) % 3
         fitVideo()
         osd(arrayOf("Fit", "Fill (crop)", "Stretch")[aspectMode])
+        setUiVisible(false)
     }
 
     // ---------- Tracks & subtitles ----------
@@ -496,14 +687,14 @@ class MainActivity : Activity() {
         val p = player ?: return
         val groups = p.currentTracks.groups.filter { it.type == type }
         val names = ArrayList<String>()
-        if (type == C.TRACK_TYPE_TEXT) names.add("Off")
+        val isText = type == C.TRACK_TYPE_TEXT
+        if (isText) names.add("Off")
         groups.forEachIndexed { i, g ->
             val f = g.getTrackFormat(0)
             names.add(f.label ?: f.language ?: "Track ${i + 1}")
         }
-        if (type == C.TRACK_TYPE_TEXT) names.add("Load subtitle file...")
+        if (isText) names.add("Load subtitle file...")
         listDialog(title, names.toTypedArray()) { which ->
-            val isText = type == C.TRACK_TYPE_TEXT
             if (isText && which == names.size - 1) { openPicker(2); return@listDialog }
             val b = p.trackSelectionParameters.buildUpon()
             if (isText && which == 0) b.setTrackTypeDisabled(type, true)
@@ -545,7 +736,7 @@ class MainActivity : Activity() {
                 1 -> showPicture()
                 2 -> showSpeed()
                 3 -> showSleep()
-                4 -> { locked = true; controls.hide(); topBar.visibility = View.GONE; toast("Locked. Tap screen, then Unlock") }
+                4 -> { locked = true; setUiVisible(false); toast("Locked. Tap screen, then Unlock") }
                 5 -> if (Build.VERSION.SDK_INT >= 26) enterPictureInPictureMode(PictureInPictureParams.Builder().build())
                 6 -> showAbout()
             }
@@ -675,7 +866,7 @@ class MainActivity : Activity() {
     private fun pillLp() = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) }
 
     private fun pill(t: String, onClick: () -> Unit) = TextView(this).apply {
-        text = t; setTextColor(Color.WHITE); textSize = 13f; gravity = Gravity.CENTER
+        text = t; setTextColor(Color.WHITE); textSize = 12f; gravity = Gravity.CENTER; maxLines = 1
         setPadding(0, dp(10), 0, dp(10)); background = glass(20); setOnClickListener { onClick() }
     }
 
@@ -702,6 +893,7 @@ class MainActivity : Activity() {
     }
 
     private fun glassDialog(b: AlertDialog.Builder): AlertDialog {
+        b.setOnDismissListener { afterDialog() }
         val d = b.create()
         d.window?.let { w ->
             w.setBackgroundDrawable(GradientDrawable(
@@ -719,7 +911,7 @@ class MainActivity : Activity() {
 
     private fun listDialog(title: String, items: Array<String>, onPick: (Int) -> Unit) {
         glassDialog(AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(title).setItems(items) { _, which -> onPick(which) })
+            .setTitle(title).setItems(items) { dialog, which -> dialog.dismiss(); onPick(which) })
     }
 
     private fun panel(title: String, content: View): AlertDialog =
