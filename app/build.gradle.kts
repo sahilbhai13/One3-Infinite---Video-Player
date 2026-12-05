@@ -13,7 +13,7 @@ val vPatch = ver.getProperty("patch").toInt()
 
 android {
     namespace = "com.one3infinite.player"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "com.one3infinite.player"
         minSdk = 24
@@ -30,8 +30,10 @@ android {
 }
 
 dependencies {
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
-    implementation("androidx.media3:media3-exoplayer-dash:1.4.1")
-    implementation("androidx.media3:media3-ui:1.4.1")
+    implementation("androidx.media3:media3-exoplayer:1.7.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.7.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.7.1")
+    implementation("androidx.media3:media3-ui:1.7.1")
+    // FFmpeg software decoders (GPL-3.0): AC3, EAC3, DTS, TrueHD, FLAC, Opus, Vorbis, H.264, HEVC, VP8, VP9, AV1
+    implementation("io.github.anilbeesetti:nextlib-media3ext:1.7.1-0.9.0")
 }
