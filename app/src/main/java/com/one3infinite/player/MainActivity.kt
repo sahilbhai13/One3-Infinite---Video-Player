@@ -13,13 +13,21 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.PorterDuff
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
@@ -42,6 +50,7 @@ import android.util.Log
 import android.util.LruCache
 import android.util.Size
 import android.view.*
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -49,6 +58,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -59,6 +69,7 @@ import java.util.concurrent.Executors
 
 data class Media(val uri: Uri, val title: String, val dur: Long, val sub: String)
 data class Folder(val key: String, val name: String, val count: Int, val thumb: Uri)
+data class Entry(val title: String, val sub: String, val thumb: Uri, val folder: Folder?, val media: Media?)
 
 /** Themes: AMOLED black background with different accent / glass tints. */
 class Th(val name: String, val gold: Int, val text: Int, val muted: Int, val label: Int,
@@ -76,20 +87,79 @@ val THEMES = listOf(
 
 fun A(c: Int, a: Float): Int = (c and 0x00FFFFFF) or ((a.coerceIn(0f, 1f) * 255).toInt() shl 24)
 
+/** Transparent liquid glass: faint tinted body, top sheen, bright diagonal rim, soft bottom glow. */
+class LiquidGlass(private val radius: Float, private val tint: Int, private val k: Float = 1f) : Drawable() {
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sheen = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val inner = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f }
+    private val r = RectF()
+    private val r2 = RectF()
+    private var w = 0f
+    private var h = 0f
+
+    override fun onBoundsChange(b: Rect) {
+        super.onBoundsChange(b)
+        w = b.width().toFloat(); h = b.height().toFloat()
+        r.set(b.left + 1.5f, b.top + 1.5f, b.right - 1.5f, b.bottom - 1.5f)
+        r2.set(b.left + 4f, b.top + 4f, b.right - 4f, b.bottom - 4f)
+        val white = 0xFFFFFFFF.toInt()
+        fill.shader = LinearGradient(0f, 0f, 0f, h, intArrayOf(A(tint, 0.15f * k), A(tint, 0.04f * k), A(tint, 0.08f * k)), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+        sheen.shader = LinearGradient(0f, 0f, 0f, h * 0.42f, A(white, 0.34f * k), A(white, 0f), Shader.TileMode.CLAMP)
+        glow.shader = LinearGradient(0f, h, 0f, h * 0.72f, A(tint, 0.20f * k), A(tint, 0f), Shader.TileMode.CLAMP)
+        rim.shader = LinearGradient(0f, 0f, w, h, intArrayOf(A(white, 0.90f), A(white, 0.08f), A(white, 0.50f)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+        inner.shader = LinearGradient(0f, 0f, w, h, intArrayOf(A(white, 0.22f), A(white, 0f), A(white, 0.14f)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+    }
+
+    override fun draw(c: Canvas) {
+        if (w <= 0f) return
+        c.drawRoundRect(r, radius, radius, fill)
+        c.save(); c.clipRect(0f, 0f, w, h * 0.42f); c.drawRoundRect(r, radius, radius, sheen); c.restore()
+        c.save(); c.clipRect(0f, h * 0.72f, w, h); c.drawRoundRect(r, radius, radius, glow); c.restore()
+        c.drawRoundRect(r2, radius - 3f, radius - 3f, inner)
+        c.drawRoundRect(r, radius, radius, rim)
+    }
+
+    override fun setAlpha(alpha: Int) { }
+    override fun setColorFilter(cf: ColorFilter?) { }
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/** Detects pinch in / out without blocking the list underneath. */
+class PinchFrame(ctx: Context, private val onPinch: (Boolean) -> Unit) : FrameLayout(ctx) {
+    private var acc = 1f
+    private val sgd = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean { acc = 1f; return true }
+        override fun onScale(detector: ScaleGestureDetector): Boolean { acc *= detector.scaleFactor; return true }
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            if (acc > 1.18f) onPinch(true) else if (acc < 0.85f) onPinch(false)
+        }
+    })
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean { sgd.onTouchEvent(ev); return super.dispatchTouchEvent(ev) }
+}
+
 class MainActivity : Activity() {
+    private class Act(val id: String, val label: String, val icon: Int, val def: Int, val go: () -> Unit, val on: () -> Boolean = { false })
+
     private var player: ExoPlayer? = null
     private val handler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(2)
     private val thumbs = LruCache<String, Bitmap>(80)
     private lateinit var prefs: SharedPreferences   // resume positions
-    private lateinit var sp: SharedPreferences      // settings, history, crash
+    private lateinit var sp: SharedPreferences      // settings, favourites, streams, crash
     private lateinit var th: Th
+    private lateinit var acts: List<Act>
 
     private lateinit var root: FrameLayout
     private lateinit var libLayer: LinearLayout
     private lateinit var libraryPage: LinearLayout
-    private lateinit var themesPage: ScrollView
     private lateinit var settingsPage: ScrollView
+    private lateinit var streamPage: ScrollView
+    private lateinit var searchBox: EditText
+    private lateinit var pinchFrame: PinchFrame
+    private lateinit var midRow: LinearLayout
     private lateinit var listView: ListView
     private lateinit var gridView: GridView
     private lateinit var emptyView: TextView
@@ -98,6 +168,7 @@ class MainActivity : Activity() {
     private val tabViews = ArrayList<TextView>()
     private val navTexts = ArrayList<TextView>()
     private lateinit var playerLayer: FrameLayout
+    private lateinit var sv: SurfaceView
     private lateinit var tv: TextureView
     private lateinit var subs: SubtitleView
     private lateinit var ctl: LinearLayout
@@ -105,8 +176,9 @@ class MainActivity : Activity() {
     private lateinit var posTv: TextView
     private lateinit var durTv: TextView
     private lateinit var playBtn: ImageButton
-    private lateinit var speedChip: TextView
-    private lateinit var abChip: TextView
+    private lateinit var bottomIcons: LinearLayout
+    private lateinit var topIcons: LinearLayout
+    private lateinit var moreBtn: ImageView
     private lateinit var topBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var osd: TextView
@@ -118,13 +190,16 @@ class MainActivity : Activity() {
     private var allItems: List<Media> = emptyList()
     private var items: List<Media> = emptyList()
     private var folders: List<Folder> = emptyList()
+    private var entries: List<Entry> = emptyList()
     private var queue: List<Media> = emptyList()
     private var queueIdx = -1
-    private var tab = 0            // 0 videos, 1 folders, 2 audio, 3 history
-    private var page = 0           // 0 library, 2 themes, 3 settings
+    private var tab = 0            // 0 folders, 1 videos, 2 favorites, 3 stream
+    private var page = 0           // 0 library, 3 settings
     private var folder: String? = null
     private var query = ""
     private var sortMode = 0
+    private var gridFolders = true
+    private var gridVideos = false
     private var currentUri: Uri? = null
 
     private var eq: Equalizer? = null
@@ -139,6 +214,7 @@ class MainActivity : Activity() {
     private var brightness = 0f
     private var contrast = 1f
     private var saturation = 1f
+    private var useTexture = false
     private var videoW = 0
     private var videoH = 0
     private var aspectMode = 0
@@ -146,6 +222,8 @@ class MainActivity : Activity() {
     private var zoom = 1f
     private var locked = false
     private var dragging = false
+    private var sleepOn = false
+    private var bufTicks = 0
     private var abA = -1L
     private var abB = -1L
     private var gMode = 0
@@ -154,7 +232,7 @@ class MainActivity : Activity() {
     private var volAcc = 0f
     private val hideOsd = Runnable { osd.visibility = View.GONE }
     private val hideUi = Runnable { if (!dragging && player?.playWhenReady == true) setUiVisible(false) }
-    private val sleepRun = Runnable { player?.pause(); toast("Sleep timer: paused") }
+    private val sleepRun = Runnable { sleepOn = false; player?.pause(); toast("Sleep timer: paused") }
     private val ticker = object : Runnable {
         override fun run() { updateProgress(); handler.postDelayed(this, 500) }
     }
@@ -165,8 +243,11 @@ class MainActivity : Activity() {
         sp = getSharedPreferences("settings", Context.MODE_PRIVATE)
         installCrashHandler()
         th = THEMES[sp.getInt("theme", 0).coerceIn(0, THEMES.size - 1)]
+        gridFolders = sp.getBoolean("gridFolders", true)
+        gridVideos = sp.getBoolean("gridVideos", false)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        initActs()
         buildLibrary()
         buildPlayer()
         setContentView(root)
@@ -208,6 +289,52 @@ class MainActivity : Activity() {
         openSheet("Crash report", box, true)
     }
 
+    // ---------- Actions (player buttons that can be arranged in Settings) ----------
+    private fun initActs() {
+        acts = listOf(
+            Act("subs", "Subtitles", R.drawable.ic_subs, 0, { showTracks(C.TRACK_TYPE_TEXT, "Subtitles") }),
+            Act("audio", "Audio", R.drawable.ic_audio, 0, { showTracks(C.TRACK_TYPE_AUDIO, "Audio track") }),
+            Act("speed", "Speed", R.drawable.ic_speed, 0, { showSpeed() }, { speed != 1f }),
+            Act("ab", "A-B repeat", R.drawable.ic_ab, 0, { toggleAb() }, { abA >= 0 }),
+            Act("aspect", "Aspect", R.drawable.ic_aspect, 0, { cycleAspect() }),
+            Act("lock", "Lock", R.drawable.ic_lock, 0, { lockScreen() }),
+            Act("eq", "Audio lab", R.drawable.ic_eq, 1, { showAudio() }),
+            Act("pic", "Picture", R.drawable.ic_picture, 1, { showPicture() }),
+            Act("sleep", "Sleep timer", R.drawable.ic_sleep, 2, { showSleep() }, { sleepOn }),
+            Act("pip", "Picture-in-picture", R.drawable.ic_pip, 2, { enterPip() }),
+            Act("info", "Media info", R.drawable.ic_info, 2, { showInfo() })
+        )
+    }
+
+    private fun placeOf(a: Act) = sp.getInt("place_${a.id}", a.def)
+
+    private fun barBtn(a: Act, labeled: Boolean): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(4), dp(8), dp(4), dp(8)) }
+        col.addView(ImageView(this).apply { setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text) }, lp(dp(24), dp(24)))
+        if (labeled) col.addView(TextView(this).apply {
+            text = a.label; textSize = 9f; setTextColor(if (a.on()) th.gold else th.text); gravity = Gravity.CENTER; maxLines = 1
+            setPadding(0, dp(3), 0, 0); readable(this)
+        })
+        col.setOnClickListener { safe { a.go() }; scheduleHide() }
+        return col
+    }
+
+    private fun buildBars() {
+        bottomIcons.removeAllViews(); topIcons.removeAllViews()
+        for (a in acts) {
+            when (placeOf(a)) {
+                0 -> bottomIcons.addView(barBtn(a, true), lp(0, -2, 1f))
+                1 -> topIcons.addView(barBtn(a, false))
+            }
+        }
+        moreBtn.visibility = if (acts.any { placeOf(it) == 2 }) View.VISIBLE else View.GONE
+    }
+
+    private fun showMore() {
+        val list = acts.filter { placeOf(it) == 2 }
+        listSheet("More", list.map { it.label }) { list[it].go() }
+    }
+
     // ---------- Library ----------
     private fun perms(): Array<String> =
         if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
@@ -226,10 +353,14 @@ class MainActivity : Activity() {
 
     private fun lp(w: Int, h: Int, wt: Float = 0f) = LinearLayout.LayoutParams(w, h, wt)
 
+    private fun iconChip(res: Int, onClick: () -> Unit) = ImageView(this).apply {
+        setImageResource(res); setColorFilter(th.text); background = glass(22)
+        setPadding(dp(11), dp(11), dp(11), dp(11)); setOnClickListener { safe { onClick() } }
+    }
+
     private fun buildLibrary() {
         libLayer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
 
-        // header
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(10), dp(14), dp(6)) }
         val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         tcol.addView(TextView(this).apply {
@@ -239,83 +370,87 @@ class MainActivity : Activity() {
             text = "VIDEO PLAYER  \u00B7  v${BuildConfig.VERSION_NAME}"; textSize = 10f; letterSpacing = 0.18f; setTextColor(th.label)
         })
         head.addView(tcol, lp(0, -2, 1f))
-        head.addView(chip("Open") { openPicker(1) })
-        head.addView(chip("Stream") { askUrl() }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        head.addView(iconChip(R.drawable.ic_search) { toggleSearch() }, lp(dp(46), dp(46)))
+        head.addView(iconChip(R.drawable.ic_settings) { nav(3) }, lp(dp(46), dp(46)).apply { setMargins(dp(8), 0, 0, 0) })
         libLayer.addView(head)
 
         val content = FrameLayout(this)
         libraryPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val search = EditText(this).apply {
+        searchBox = EditText(this).apply {
             hint = "Search"; setHintTextColor(A(th.text, 0.4f)); setTextColor(th.text); textSize = 14f; setSingleLine()
-            background = glass(22); setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = glass(22); setPadding(dp(18), dp(10), dp(18), dp(10)); visibility = View.GONE
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) { }
                 override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { }
                 override fun afterTextChanged(s: Editable?) { query = s?.toString()?.trim() ?: ""; refreshView() }
             })
         }
-        libraryPage.addView(search, lp(-1, -2).apply { setMargins(dp(14), dp(4), dp(14), dp(8)) })
+        libraryPage.addView(searchBox, lp(-1, -2).apply { setMargins(dp(14), dp(2), dp(14), dp(8)) })
 
         val row = LinearLayout(this).apply { setPadding(dp(11), 0, dp(11), dp(6)) }
-        val names = arrayOf("Videos", "Folders", "Audio", "History")
-        names.forEachIndexed { i, n ->
+        arrayOf("Folders", "Videos", "Favorites", "Stream").forEachIndexed { i, n ->
             val c = chip(n) { tab = i; folder = null; loadLibrary() }
             tabViews.add(c)
             row.addView(c, lp(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
         }
         libraryPage.addView(row)
 
-        val mid = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, dp(18), dp(6)) }
+        midRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, dp(18), dp(6)) }
         backBtn = TextView(this).apply {
             setTextColor(th.gold); textSize = 14f; visibility = View.GONE
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
             setOnClickListener { folder = null; refreshView() }
         }
-        mid.addView(backBtn, lp(0, -2, 1f))
+        midRow.addView(backBtn, lp(0, -2, 1f))
         sortBtn = TextView(this).apply {
-            text = "SORT \u00B7 NEWEST"; textSize = 10f; letterSpacing = 0.12f; setTextColor(th.label); gravity = Gravity.END
+            text = "SORT"; textSize = 10f; letterSpacing = 0.12f; setTextColor(th.label); gravity = Gravity.END
             setPadding(dp(8), dp(6), 0, dp(6))
             setOnClickListener { sortMode = (sortMode + 1) % 3; refreshView() }
         }
-        mid.addView(sortBtn, lp(-2, -2))
-        libraryPage.addView(mid)
+        midRow.addView(sortBtn, lp(-2, -2))
+        libraryPage.addView(midRow)
 
         emptyView = TextView(this).apply {
-            text = "No media found.\nAllow storage access, or tap Open to pick a file."
+            text = "Nothing here yet."
             setTextColor(th.muted); gravity = Gravity.CENTER; setPadding(dp(20), dp(40), dp(20), 0); visibility = View.GONE
         }
         libraryPage.addView(emptyView)
+
+        pinchFrame = PinchFrame(this) { grid ->
+            if (tab == 0 && folder == null) { gridFolders = grid; sp.edit().putBoolean("gridFolders", grid).apply() }
+            else { gridVideos = grid; sp.edit().putBoolean("gridVideos", grid).apply() }
+            refreshView(); toast(if (grid) "Grid view" else "List view")
+        }
         gridView = GridView(this).apply {
             numColumns = 2; horizontalSpacing = dp(10); verticalSpacing = dp(10)
             setPadding(dp(14), 0, dp(14), dp(12)); clipToPadding = false
-            selector = ColorDrawable(0); cacheColorHint = 0; adapter = FolderAdapter(); visibility = View.GONE
-            setOnItemClickListener { _, _, pos, _ -> folders.getOrNull(pos)?.let { folder = it.key; refreshView() } }
+            selector = ColorDrawable(0); cacheColorHint = 0; adapter = EntryAdapter(true); visibility = View.GONE
+            setOnItemClickListener { _, _, pos, _ -> onEntry(pos) }
+            setOnItemLongClickListener { _, _, pos, _ -> onEntryLong(pos); true }
         }
-        libraryPage.addView(gridView, lp(-1, 0, 1f))
         listView = ListView(this).apply {
             divider = ColorDrawable(0); dividerHeight = dp(8)
             setPadding(dp(14), 0, dp(14), dp(12)); clipToPadding = false
-            selector = ColorDrawable(0); cacheColorHint = 0; adapter = MediaAdapter()
-            setOnItemClickListener { _, _, pos, _ ->
-                items.getOrNull(pos)?.let { queue = items; queueIdx = pos; play(it.uri, it.title) }
-            }
+            selector = ColorDrawable(0); cacheColorHint = 0; adapter = EntryAdapter(false)
+            setOnItemClickListener { _, _, pos, _ -> onEntry(pos) }
+            setOnItemLongClickListener { _, _, pos, _ -> onEntryLong(pos); true }
         }
-        libraryPage.addView(listView, lp(-1, 0, 1f))
+        pinchFrame.addView(gridView, FrameLayout.LayoutParams(-1, -1))
+        pinchFrame.addView(listView, FrameLayout.LayoutParams(-1, -1))
+        libraryPage.addView(pinchFrame, lp(-1, 0, 1f))
+
+        streamPage = ScrollView(this).apply { visibility = View.GONE }
+        libraryPage.addView(streamPage, lp(-1, 0, 1f))
         content.addView(libraryPage, FrameLayout.LayoutParams(-1, -1))
 
-        themesPage = ScrollView(this).apply { visibility = View.GONE }
-        themesPage.addView(buildThemes(), ViewGroup.LayoutParams(-1, -2))
-        content.addView(themesPage, FrameLayout.LayoutParams(-1, -1))
         settingsPage = ScrollView(this).apply { visibility = View.GONE }
-        settingsPage.addView(buildSettings(), ViewGroup.LayoutParams(-1, -2))
         content.addView(settingsPage, FrameLayout.LayoutParams(-1, -1))
         libLayer.addView(content, lp(-1, 0, 1f))
 
-        // bottom glass navigation
         val nav = LinearLayout(this).apply { background = glass(28, true); gravity = Gravity.CENTER_VERTICAL }
-        arrayOf("Library", "Equalizer", "Themes", "Settings").forEachIndexed { i, n ->
+        arrayOf("Library", "Equalizer").forEachIndexed { i, n ->
             val t = TextView(this).apply {
-                text = n; textSize = 12f; gravity = Gravity.CENTER; setPadding(0, dp(15), 0, dp(15))
+                text = n; textSize = 13f; gravity = Gravity.CENTER; setPadding(0, dp(15), 0, dp(15))
                 setOnClickListener { safe { nav(i) } }
             }
             navTexts.add(t)
@@ -327,39 +462,55 @@ class MainActivity : Activity() {
         updateTabs()
     }
 
+    private fun toggleSearch() {
+        if (page != 0) nav(0)
+        val show = searchBox.visibility != View.VISIBLE
+        searchBox.visibility = if (show) View.VISIBLE else View.GONE
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (show) { searchBox.requestFocus(); imm.showSoftInput(searchBox, 0) }
+        else { searchBox.setText(""); imm.hideSoftInputFromWindow(searchBox.windowToken, 0) }
+    }
+
     private fun nav(i: Int) {
         if (i == 1) { showAudio(); return }
         page = i
         libraryPage.visibility = if (i == 0) View.VISIBLE else View.GONE
-        themesPage.visibility = if (i == 2) View.VISIBLE else View.GONE
         settingsPage.visibility = if (i == 3) View.VISIBLE else View.GONE
+        if (i == 3) { settingsPage.removeAllViews(); settingsPage.addView(buildSettings(), ViewGroup.LayoutParams(-1, -2)) }
         navTexts.forEachIndexed { k, t ->
-            val on = k == i
+            val on = k == 0 && i == 0
             t.setTextColor(if (on) th.gold else th.muted)
             t.typeface = Typeface.create(Typeface.SANS_SERIF, if (on) Typeface.BOLD else Typeface.NORMAL)
         }
     }
 
-    private fun buildThemes(): LinearLayout {
-        val col = column()
-        col.addView(TextView(this).apply { text = "Themes"; textSize = 22f; setTextColor(th.text); typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD); setPadding(0, dp(8), 0, dp(4)) })
-        col.addView(note("AMOLED black background with your choice of accent glass."))
-        THEMES.forEachIndexed { i, t ->
-            val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
-            r.addView(View(this).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(t.g1, t.g2, t.g3)).apply { shape = GradientDrawable.OVAL }
-            }, lp(dp(28), dp(28)))
-            r.addView(TextView(this).apply { text = t.name; textSize = 15f; setTextColor(th.text); setPadding(dp(14), 0, 0, 0) }, lp(0, -2, 1f))
-            if (THEMES[i] === th) r.addView(TextView(this).apply { text = "ACTIVE"; textSize = 10f; letterSpacing = 0.15f; setTextColor(th.gold) })
-            r.setOnClickListener { safe { sp.edit().putInt("theme", i).apply(); recreate() } }
-            col.addView(r, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
-        }
-        return col
+    private fun sectionLabel(t: String) = TextView(this).apply {
+        text = t; textSize = 10f; letterSpacing = 0.18f; setTextColor(th.label); setPadding(dp(4), dp(20), 0, dp(6))
     }
 
     private fun buildSettings(): LinearLayout {
         val col = column()
-        col.addView(TextView(this).apply { text = "Settings"; textSize = 22f; setTextColor(th.text); typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD); setPadding(0, dp(8), 0, dp(4)) })
+        col.addView(TextView(this).apply {
+            text = "\u2039  Settings"; textSize = 22f; setTextColor(th.text); typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            setPadding(0, dp(8), 0, dp(4)); setOnClickListener { nav(0) }
+        })
+
+        col.addView(sectionLabel("THEME"))
+        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val sr = LinearLayout(this).apply { setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        THEMES.forEachIndexed { i, t ->
+            val dot = View(this).apply {
+                background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(t.g1, t.g2, t.g3)).apply {
+                    shape = GradientDrawable.OVAL; if (t === th) setStroke(dp(3), Color.WHITE)
+                }
+                setOnClickListener { safe { sp.edit().putInt("theme", i).apply(); recreate() } }
+            }
+            sr.addView(dot, lp(dp(46), dp(46)).apply { setMargins(0, 0, dp(12), 0) })
+        }
+        hs.addView(sr)
+        col.addView(hs)
+        col.addView(note(th.name))
+
         fun toggle(title: String, sub: String, key: String, def: Boolean) {
             val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(12), dp(16), dp(12)) }
             val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -373,19 +524,83 @@ class MainActivity : Activity() {
             })
             col.addView(r, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
         }
+        col.addView(sectionLabel("PLAYBACK"))
         toggle("Gestures", "Swipe seek, brightness, volume, pinch zoom", "gestures", true)
         toggle("Resume playback", "Continue from where you stopped", "resume", true)
         toggle("Play next automatically", "Go to the next item in the list", "autonext", true)
         toggle("Auto picture-in-picture", "Shrink video when you leave the app", "autopip", true)
-        val about = TextView(this).apply {
-            text = "ABOUT"; textSize = 10f; letterSpacing = 0.18f; setTextColor(th.label); setPadding(dp(4), dp(18), 0, dp(4))
+
+        col.addView(sectionLabel("VIDEO DECODER (4K / 10-BIT / HEVC)"))
+        val modes = listOf("Auto (hardware first)", "Software first (FFmpeg)", "Hardware only")
+        val dr = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
+        dr.addView(TextView(this).apply { text = modes[sp.getInt("decoder", 0).coerceIn(0, 2)]; textSize = 15f; setTextColor(th.text) }, lp(0, -2, 1f))
+        dr.addView(TextView(this).apply { text = "CHANGE"; textSize = 10f; letterSpacing = 0.15f; setTextColor(th.gold) })
+        dr.setOnClickListener {
+            listSheet("Video decoder", modes) { sp.edit().putInt("decoder", it).apply(); toast("Restarting player..."); recreate() }
         }
-        col.addView(about)
+        col.addView(dr, lp(-1, -2).apply { setMargins(0, dp(4), 0, 0) })
+        col.addView(note("If a video shows a black screen or stays loading, try Software first."))
+
+        col.addView(sectionLabel("PLAYER BUTTON LAYOUT"))
+        col.addView(note("Tap an item to move it: Bottom bar, Top bar, or More menu."))
+        val names = arrayOf("Bottom bar", "Top bar", "More menu")
+        for (a in acts) {
+            val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(12), dp(16), dp(12)) }
+            r.addView(ImageView(this).apply { setImageResource(a.icon); setColorFilter(th.text) }, lp(dp(22), dp(22)))
+            r.addView(TextView(this).apply { text = a.label; textSize = 15f; setTextColor(th.text); setPadding(dp(14), 0, 0, 0) }, lp(0, -2, 1f))
+            val pl = TextView(this).apply { text = names[placeOf(a)]; textSize = 12f; setTextColor(th.gold) }
+            r.addView(pl)
+            r.setOnClickListener {
+                val n = (placeOf(a) + 1) % 3
+                sp.edit().putInt("place_${a.id}", n).apply(); pl.text = names[n]; buildBars()
+            }
+            col.addView(r, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
+        }
+
+        col.addView(sectionLabel("ABOUT"))
         col.addView(TextView(this).apply {
             text = "One3 Infinite - Video Player\nVersion ${BuildConfig.VERSION_NAME}\nDeveloper: One3 Infinite Studio\nFFmpeg decoders via NextLib (GPL-3.0)"
             textSize = 13f; setTextColor(th.muted); background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14))
         })
         return col
+    }
+
+    private fun buildStream() {
+        val col = column()
+        col.addView(note("PLAY FROM URL"))
+        val et = EditText(this).apply {
+            hint = "https://..."; setTextColor(th.text); setHintTextColor(A(th.text, 0.4f)); setSingleLine()
+            background = glass(18); setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        col.addView(et, lp(-1, -2).apply { setMargins(0, dp(6), 0, dp(10)) })
+        val row = LinearLayout(this)
+        row.addView(chip("Play") {
+            val u = et.text.toString().trim()
+            if (u.isNotEmpty()) playStream(u)
+        })
+        row.addView(chip("Paste") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            et.setText(cm.primaryClip?.getItemAt(0)?.text ?: "")
+        }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        row.addView(chip("Open file") { openPicker(1) }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        col.addView(row)
+        val recent = streamsList()
+        if (recent.isNotEmpty()) {
+            col.addView(note("RECENT"))
+            for (u in recent) col.addView(TextView(this).apply {
+                text = u; setTextColor(th.text); textSize = 13f; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
+                background = glass(18); setPadding(dp(16), dp(12), dp(16), dp(12)); setOnClickListener { playStream(u) }
+            }, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
+        }
+        streamPage.removeAllViews()
+        streamPage.addView(col, ViewGroup.LayoutParams(-1, -2))
+    }
+
+    private fun streamsList(): List<String> = (sp.getString("streams", "") ?: "").split("\u0002").filter { it.isNotBlank() }
+
+    private fun playStream(u: String) {
+        sp.edit().putString("streams", (listOf(u) + streamsList().filter { it != u }).take(10).joinToString("\u0002")).apply()
+        queue = emptyList(); play(Uri.parse(u), u)
     }
 
     private fun updateTabs() {
@@ -395,13 +610,13 @@ class MainActivity : Activity() {
 
     private fun loadLibrary() {
         updateTabs()
-        if (tab == 3) { allItems = histList(); refreshView(); return }
-        val video = tab != 2
+        if (tab == 2) { allItems = favList(); refreshView(); return }
+        if (tab == 3) { refreshView(); return }
         pool.execute {
             val list = ArrayList<Media>()
             try {
-                val base = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                val proj = arrayOf("_id", "_display_name", "duration", if (video) "bucket_display_name" else "artist")
+                val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                val proj = arrayOf("_id", "_display_name", "duration", "bucket_display_name")
                 contentResolver.query(base, proj, null, null, "date_added DESC")?.use { c ->
                     while (c.moveToNext()) {
                         list.add(Media(ContentUris.withAppendedId(base, c.getLong(0)), c.getString(1) ?: "Media", c.getLong(2), c.getString(3) ?: ""))
@@ -412,81 +627,96 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun subtitleOf(m: Media): String {
+        val pos = prefs.getLong(m.uri.toString(), 0L)
+        val pct = if (m.dur > 0 && pos > 0) "  \u00B7  ${pos * 100 / m.dur}%" else ""
+        val d = if (m.dur > 0) fmt(m.dur) else ""
+        val star = if (isFav(m.uri)) "\u2605  " else ""
+        return "$star${m.sub}  $d$pct".trim()
+    }
+
     private fun refreshView() {
         updateTabs()
+        val stream = tab == 3
+        streamPage.visibility = if (stream) View.VISIBLE else View.GONE
+        pinchFrame.visibility = if (stream) View.GONE else View.VISIBLE
+        midRow.visibility = if (stream) View.GONE else View.VISIBLE
+        if (stream) { emptyView.visibility = View.GONE; buildStream(); return }
         val f = folder
         val q = query.lowercase()
-        val foldersMode = tab == 1 && f == null
+        val foldersMode = tab == 0 && f == null
         if (foldersMode) {
             folders = allItems.groupBy { it.sub }
                 .map { (k, v) -> Folder(k, if (k.isEmpty()) "Unknown" else k, v.size, v.first().uri) }
                 .filter { q.isEmpty() || it.name.lowercase().contains(q) }
                 .sortedBy { it.name.lowercase() }
-            (gridView.adapter as BaseAdapter).notifyDataSetChanged()
+            entries = folders.map { Entry(it.name, "${it.count} videos", it.thumb, it, null) }
         } else {
-            var l = if (tab == 1) allItems.filter { it.sub == f } else allItems
+            var l = if (tab == 0) allItems.filter { it.sub == f } else allItems
             if (q.isNotEmpty()) l = l.filter { it.title.lowercase().contains(q) }
             items = when (sortMode) {
                 1 -> l.sortedBy { it.title.lowercase() }
                 2 -> l.sortedByDescending { it.dur }
                 else -> l
             }
-            (listView.adapter as BaseAdapter).notifyDataSetChanged()
+            entries = items.map { Entry(it.title, subtitleOf(it), it.uri, null, it) }
         }
-        gridView.visibility = if (foldersMode) View.VISIBLE else View.GONE
-        listView.visibility = if (foldersMode) View.GONE else View.VISIBLE
-        backBtn.visibility = if (tab == 1 && f != null) View.VISIBLE else View.GONE
+        val grid = if (foldersMode) gridFolders else gridVideos
+        gridView.visibility = if (grid) View.VISIBLE else View.GONE
+        listView.visibility = if (grid) View.GONE else View.VISIBLE
+        (gridView.adapter as BaseAdapter).notifyDataSetChanged()
+        (listView.adapter as BaseAdapter).notifyDataSetChanged()
+        backBtn.visibility = if (tab == 0 && f != null) View.VISIBLE else View.GONE
         if (f != null) backBtn.text = "\u2039  ${if (f.isEmpty()) "Unknown" else f}"
-        val n = if (foldersMode) folders.size else items.size
-        emptyView.visibility = if (n == 0) View.VISIBLE else View.GONE
+        emptyView.text = if (tab == 2) "No favorites yet.\nLong-press a video to add it." else "No videos found.\nAllow storage access, or use Stream > Open file."
+        emptyView.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
     }
 
-    private fun histList(): List<Media> = (sp.getString("hist", "") ?: "").split("\u0002").filter { it.isNotBlank() }.mapNotNull { e ->
+    private fun onEntry(pos: Int) {
+        val e = entries.getOrNull(pos) ?: return
+        val fo = e.folder
+        val m = e.media
+        if (fo != null) { folder = fo.key; refreshView() }
+        else if (m != null) { queue = items; queueIdx = items.indexOfFirst { it.uri == m.uri }; play(m.uri, m.title) }
+    }
+
+    private fun onEntryLong(pos: Int) {
+        val m = entries.getOrNull(pos)?.media ?: return
+        val cur = favList()
+        val n = if (cur.any { it.uri == m.uri }) cur.filter { it.uri != m.uri } else listOf(Media(m.uri, m.title, m.dur, "Favorite")) + cur
+        sp.edit().putString("favs", n.joinToString("\u0002") { "${it.uri}\u0001${it.title}\u0001${it.dur}" }).apply()
+        toast(if (n.size > cur.size) "Added to favorites" else "Removed from favorites")
+        if (tab == 2) allItems = favList()
+        refreshView()
+    }
+
+    private fun favList(): List<Media> = (sp.getString("favs", "") ?: "").split("\u0002").filter { it.isNotBlank() }.mapNotNull { e ->
         val p = e.split("\u0001")
-        if (p.size >= 2) Media(Uri.parse(p[0]), p[1], 0L, "Recently played") else null
+        if (p.size >= 2) Media(Uri.parse(p[0]), p[1], p.getOrNull(2)?.toLongOrNull() ?: 0L, "Favorite") else null
     }
 
-    private fun histAdd(uri: Uri, title: String) {
-        val cur = histList().filter { it.uri != uri }
-        val n = (listOf(Media(uri, title, 0L, "")) + cur).take(40)
-        sp.edit().putString("hist", n.joinToString("\u0002") { "${it.uri}\u0001${it.title}" }).apply()
-    }
+    private fun isFav(uri: Uri) = favList().any { it.uri == uri }
 
-    private inner class MediaAdapter : BaseAdapter() {
-        override fun getCount() = items.size
-        override fun getItem(position: Int) = items[position]
+    private inner class EntryAdapter(private val grid: Boolean) : BaseAdapter() {
+        override fun getCount() = entries.size
+        override fun getItem(position: Int) = entries[position]
         override fun getItemId(position: Int) = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val m = items[position]
-            val row = (convertView as? LinearLayout) ?: buildRow()
-            val iv = row.getChildAt(0) as ImageView
-            val col = row.getChildAt(1) as LinearLayout
-            (col.getChildAt(0) as TextView).text = m.title
-            val pos = prefs.getLong(m.uri.toString(), 0L)
-            val pct = if (m.dur > 0 && pos > 0) "  \u00B7  ${pos * 100 / m.dur}%" else ""
-            val d = if (m.dur > 0) fmt(m.dur) else ""
-            (col.getChildAt(1) as TextView).text = "${m.sub}  $d$pct".trim()
-            iv.tag = m.uri
+            val e = entries[position]
+            val v = (convertView as? LinearLayout) ?: if (grid) buildTile() else buildRow()
+            val iv = v.getChildAt(0) as ImageView
+            if (grid) {
+                (v.getChildAt(1) as TextView).text = e.title
+                (v.getChildAt(2) as TextView).text = e.sub
+            } else {
+                val col = v.getChildAt(1) as LinearLayout
+                (col.getChildAt(0) as TextView).text = e.title
+                (col.getChildAt(1) as TextView).text = e.sub
+            }
+            iv.tag = e.thumb
             iv.setImageBitmap(null)
-            loadThumb(m.uri, iv)
-            return row
-        }
-    }
-
-    private inner class FolderAdapter : BaseAdapter() {
-        override fun getCount() = folders.size
-        override fun getItem(position: Int) = folders[position]
-        override fun getItemId(position: Int) = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val f = folders[position]
-            val tile = (convertView as? LinearLayout) ?: buildTile()
-            val iv = tile.getChildAt(0) as ImageView
-            (tile.getChildAt(1) as TextView).text = f.name
-            (tile.getChildAt(2) as TextView).text = "${f.count} videos"
-            iv.tag = f.thumb
-            iv.setImageBitmap(null)
-            loadThumb(f.thumb, iv)
-            return tile
+            loadThumb(e.thumb, iv)
+            return v
         }
     }
 
@@ -498,8 +728,8 @@ class MainActivity : Activity() {
     private fun buildTile(): LinearLayout {
         val tile = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(10)); background = glass(20) }
         tile.addView(ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }, lp(-1, dp(96)))
-        tile.addView(TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; typeface = Typeface.SERIF; setPadding(dp(4), dp(8), dp(4), 0) })
-        tile.addView(TextView(this).apply { setTextColor(th.label); textSize = 11f; setPadding(dp(4), dp(2), dp(4), 0) })
+        tile.addView(TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = Typeface.SERIF; setPadding(dp(4), dp(8), dp(4), 0) })
+        tile.addView(TextView(this).apply { setTextColor(th.label); textSize = 11f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(4), dp(2), dp(4), 0) })
         return tile
     }
 
@@ -541,30 +771,20 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun askUrl() {
-        val et = EditText(this).apply {
-            hint = "https://..."; setTextColor(th.text); setHintTextColor(A(th.text, 0.4f)); setSingleLine()
-            background = glass(18); setPadding(dp(16), dp(10), dp(16), dp(10))
-        }
-        val box = column(); box.addView(et)
-        box.addView(chip("Play") {
-            val u = et.text.toString().trim()
-            if (u.isNotEmpty()) { closeSheet(false); queue = emptyList(); play(Uri.parse(u), u) }
-        }, lp(-2, -2).apply { setMargins(0, dp(12), 0, 0) })
-        openSheet("Play network stream", box)
-    }
-
     // ---------- Player UI ----------
     private fun buildPlayer() {
         playerLayer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); visibility = View.GONE }
-        tv = TextureView(this)
+        sv = SurfaceView(this)
+        tv = TextureView(this).apply { visibility = View.GONE }
+        playerLayer.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
         playerLayer.addView(tv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
         subs = SubtitleView(this)
         playerLayer.addView(subs, FrameLayout.LayoutParams(-1, -1))
 
-        ctl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = glass(28, true); setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        posTv = TextView(this).apply { text = "0:00"; setTextColor(th.text); textSize = 12f }
-        durTv = TextView(this).apply { text = "0:00"; setTextColor(th.muted); textSize = 12f }
+        // bottom: transparent liquid glass panel
+        ctl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = lg(30); setPadding(dp(16), dp(12), dp(16), dp(8)) }
+        posTv = TextView(this).apply { text = "0:00"; setTextColor(th.text); textSize = 12f; readable(this) }
+        durTv = TextView(this).apply { text = "0:00"; setTextColor(th.text); textSize = 12f; readable(this) }
         seek = SeekBar(this).apply {
             max = 1000; tintBar(this)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -606,38 +826,41 @@ class MainActivity : Activity() {
         btnRow.addView(glow, lp(dp(104), dp(104)))
         btnRow.addView(iconBtn(android.R.drawable.ic_media_ff, th.text) { seekBy(10000L) })
         btnRow.addView(iconBtn(android.R.drawable.ic_media_next, th.text) { playRelative(1) })
-        ctl.addView(btnRow, lp(-1, -2).apply { setMargins(0, -dp(10), 0, -dp(10)) })
+        ctl.addView(btnRow, lp(-1, -2).apply { setMargins(0, -dp(12), 0, -dp(10)) })
 
-        val pills = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        speedChip = chip("1.0x") { showSpeed() }
-        abChip = chip("A-B") { toggleAb() }
-        pills.addView(speedChip, lp(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
-        pills.addView(abChip, lp(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
-        pills.addView(chip("Aspect") { cycleAspect() }, lp(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
-        pills.addView(chip("Lock") { lockScreen() }, lp(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
-        ctl.addView(pills, lp(-1, -2).apply { setMargins(0, dp(6), 0, 0) })
-        playerLayer.addView(ctl, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(20)) })
+        bottomIcons = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        ctl.addView(bottomIcons, lp(-1, -2))
+        playerLayer.addView(ctl, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(18)) })
 
-        topBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(24, true); setPadding(dp(6), dp(2), dp(6), dp(2)) }
-        topBar.addView(label("\u2039") { backToLibrary() })
+        // top: transparent glass bar with title and arranged icons
+        topBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = lg(26); setPadding(dp(6), dp(2), dp(6), dp(2)) }
+        topBar.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_back); setColorFilter(th.text); setPadding(dp(10), dp(12), dp(10), dp(12))
+            setOnClickListener { safe { backToLibrary() } }
+        }, lp(dp(44), dp(48)))
         titleView = TextView(this).apply {
-            setTextColor(th.text); textSize = 14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; typeface = Typeface.SERIF
+            setTextColor(th.text); textSize = 14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; typeface = Typeface.SERIF; readable(this)
         }
         topBar.addView(titleView, lp(0, -2, 1f))
-        topBar.addView(label("Subs") { showTracks(C.TRACK_TYPE_TEXT, "Subtitles") })
-        topBar.addView(label("Audio") { showTracks(C.TRACK_TYPE_AUDIO, "Audio track") })
-        topBar.addView(label("More") { showMore() })
+        topIcons = LinearLayout(this)
+        topBar.addView(topIcons)
+        moreBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_more); setColorFilter(th.text); setPadding(dp(10), dp(12), dp(10), dp(12))
+            setOnClickListener { safe { showMore() } }
+        }
+        topBar.addView(moreBtn, lp(dp(44), dp(48)))
         playerLayer.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(10), dp(28), dp(10), 0) })
+        buildBars()
 
         osd = TextView(this).apply {
-            setTextColor(th.text); textSize = 18f; gravity = Gravity.CENTER; background = glass(24, true); typeface = Typeface.SERIF
-            setPadding(dp(22), dp(12), dp(22), dp(12)); visibility = View.GONE
+            setTextColor(th.text); textSize = 18f; gravity = Gravity.CENTER; background = lg(24); typeface = Typeface.SERIF
+            setPadding(dp(22), dp(12), dp(22), dp(12)); visibility = View.GONE; readable(this)
         }
         playerLayer.addView(osd, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         unlockBtn = TextView(this).apply {
-            text = "Unlock"; setTextColor(th.gold); background = glass(22, true)
-            setPadding(dp(20), dp(10), dp(20), dp(10)); visibility = View.GONE
+            text = "Unlock"; setTextColor(th.gold); background = lg(22)
+            setPadding(dp(20), dp(10), dp(20), dp(10)); visibility = View.GONE; readable(this)
             setOnClickListener { locked = false; visibility = View.GONE; setUiVisible(true); toast("Unlocked") }
         }
         playerLayer.addView(unlockBtn, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(40), dp(16), 0) })
@@ -647,7 +870,7 @@ class MainActivity : Activity() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 if (locked || !sp.getBoolean("gestures", true)) return true
                 zoom = (zoom * detector.scaleFactor).coerceIn(1f, 4f)
-                tv.scaleX = zoom; tv.scaleY = zoom
+                fitVideo()
                 osd("Zoom ${(zoom * 100).toInt()}%")
                 return true
             }
@@ -723,7 +946,7 @@ class MainActivity : Activity() {
 
     private fun tintBar(s: SeekBar) {
         s.progressTintList = ColorStateList.valueOf(th.gold)
-        s.progressBackgroundTintList = ColorStateList.valueOf(A(th.text, 0.25f))
+        s.progressBackgroundTintList = ColorStateList.valueOf(A(th.text, 0.30f))
         s.thumbTintList = ColorStateList.valueOf(th.gold)
     }
 
@@ -738,7 +961,7 @@ class MainActivity : Activity() {
         ctl.visibility = if (show) View.VISIBLE else View.GONE
         topBar.visibility = if (show) View.VISIBLE else View.GONE
         handler.removeCallbacks(hideUi)
-        if (show) scheduleHide()
+        if (show) { buildBars(); scheduleHide() }
     }
 
     private fun scheduleHide() { handler.removeCallbacks(hideUi); handler.postDelayed(hideUi, 4000) }
@@ -754,6 +977,10 @@ class MainActivity : Activity() {
         val playing = p.playWhenReady && p.playbackState != Player.STATE_ENDED
         playBtn.setImageResource(if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
         if (abA >= 0 && abB > abA && p.currentPosition >= abB) p.seekTo(abA)
+        if (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING) {
+            bufTicks++
+            if (bufTicks == 16) toast("Taking long to start. Try Settings > Video decoder > Software first")
+        } else bufTicks = 0
     }
 
     @Suppress("DEPRECATION")
@@ -769,12 +996,16 @@ class MainActivity : Activity() {
 
     // ---------- Player ----------
     private fun initPlayer() {
-        val rf = NextRenderersFactory(applicationContext)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        val mode = when (sp.getInt("decoder", 0)) {
+            1 -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+            2 -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+            else -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+        }
+        val rf = NextRenderersFactory(applicationContext).setEnableDecoderFallback(true).setExtensionRendererMode(mode)
         val p = ExoPlayer.Builder(this, rf).build()
         val sid = am().generateAudioSessionId()
         if (sid > 0) { p.audioSessionId = sid; setupEffects(sid) }
-        p.setVideoTextureView(tv)
+        p.setVideoSurfaceView(sv)
         p.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoW = (videoSize.width * videoSize.pixelWidthHeightRatio).toInt(); videoH = videoSize.height
@@ -782,7 +1013,21 @@ class MainActivity : Activity() {
             }
             override fun onAudioSessionIdChanged(audioSessionId: Int) { setupEffects(audioSessionId) }
             override fun onCues(cueGroup: CueGroup) { subs.setCues(cueGroup.cues) }
-            override fun onPlayerError(error: PlaybackException) { toast("Cannot play: ${error.errorCodeName}") }
+            override fun onTracksChanged(tracks: Tracks) {
+                val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
+                if (hasVideo && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
+                    toast("This device cannot decode this video. Try Settings > Video decoder > Software first")
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                val box = column()
+                box.addView(note("THIS FILE COULD NOT BE PLAYED"))
+                box.addView(TextView(this@MainActivity).apply {
+                    text = "${error.errorCodeName}\n${error.cause?.message ?: error.message ?: ""}\n\nTip: Settings > Video decoder > Software first"
+                    setTextIsSelectable(true); setTextColor(th.text); textSize = 12f; setPadding(0, dp(8), 0, dp(8))
+                })
+                openSheet("Playback error", box)
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) {
                     if (sp.getBoolean("autonext", true) && queueIdx + 1 in queue.indices) playRelative(1) else setUiVisible(true)
@@ -796,11 +1041,8 @@ class MainActivity : Activity() {
         val p = player ?: return
         savePos()
         currentUri = uri
-        zoom = 1f; tv.scaleX = 1f; tv.scaleY = 1f; videoW = 0; videoH = 0; abA = -1L; abB = -1L
-        abChip.text = "A-B"
-        val t = title ?: displayName(uri) ?: "Media"
-        titleView.text = t
-        histAdd(uri, t)
+        zoom = 1f; videoW = 0; videoH = 0; abA = -1L; abB = -1L
+        titleView.text = title ?: displayName(uri) ?: "Media"
         val resume = if (sp.getBoolean("resume", true)) prefs.getLong(uri.toString(), 0L) else 0L
         p.setMediaItem(MediaItem.fromUri(uri), resume)
         p.prepare()
@@ -864,17 +1106,18 @@ class MainActivity : Activity() {
             sheet != null -> closeSheet(true)
             playerLayer.visibility == View.VISIBLE -> backToLibrary()
             page != 0 -> nav(0)
-            tab == 1 && folder != null -> { folder = null; refreshView() }
+            tab == 0 && folder != null -> { folder = null; refreshView() }
             else -> super.onBackPressed()
         }
     }
 
+    private fun enterPip() {
+        if (Build.VERSION.SDK_INT >= 26) enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT >= 26 && sp.getBoolean("autopip", true) &&
-            playerLayer.visibility == View.VISIBLE && player?.isPlaying == true) {
-            enterPictureInPictureMode(PictureInPictureParams.Builder().build())
-        }
+        if (sp.getBoolean("autopip", true) && playerLayer.visibility == View.VISIBLE && player?.isPlaying == true) enterPip()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
@@ -892,27 +1135,32 @@ class MainActivity : Activity() {
     private fun toggleAb() {
         val p = player ?: return
         when {
-            abA < 0 -> { abA = p.currentPosition; abChip.text = "A-"; osd("A set  ${fmt(abA)}") }
-            abB < 0 -> { abB = p.currentPosition; abChip.text = "A-B on"; osd("Repeat A-B") }
-            else -> { abA = -1L; abB = -1L; abChip.text = "A-B"; osd("A-B off") }
+            abA < 0 -> { abA = p.currentPosition; osd("A set  ${fmt(abA)}") }
+            abB < 0 -> { abB = p.currentPosition; osd("Repeat A-B") }
+            else -> { abA = -1L; abB = -1L; osd("A-B off") }
         }
     }
 
     private fun lockScreen() { locked = true; setUiVisible(false); toast("Locked. Tap screen, then Unlock") }
 
+    private fun sizeView(v: View, nw: Int, nh: Int) {
+        val lp = v.layoutParams
+        if (lp.width == nw && lp.height == nh) return
+        v.layoutParams = FrameLayout.LayoutParams(nw, nh, Gravity.CENTER)
+    }
+
     private fun fitVideo() {
         val cw = playerLayer.width; val ch = playerLayer.height
         if (videoW == 0 || videoH == 0 || cw == 0 || ch == 0) return
         val sx = cw.toFloat() / videoW; val sy = ch.toFloat() / videoH
-        val nw: Int; val nh: Int
+        var nw: Int; var nh: Int
         when (aspectMode) {
             0 -> { val s = minOf(sx, sy); nw = (videoW * s).toInt(); nh = (videoH * s).toInt() }
             1 -> { val s = maxOf(sx, sy); nw = (videoW * s).toInt(); nh = (videoH * s).toInt() }
             else -> { nw = cw; nh = ch }
         }
-        val lp = tv.layoutParams
-        if (lp.width == nw && lp.height == nh) return
-        tv.layoutParams = FrameLayout.LayoutParams(nw, nh, Gravity.CENTER)
+        nw = (nw * zoom).toInt(); nh = (nh * zoom).toInt()
+        sizeView(sv, nw, nh); sizeView(tv, nw, nh)
     }
 
     private fun cycleAspect() {
@@ -922,7 +1170,7 @@ class MainActivity : Activity() {
         setUiVisible(false)
     }
 
-    // ---------- Tracks & subtitles ----------
+    // ---------- Tracks, subtitles, info ----------
     private fun showTracks(type: Int, title: String) {
         val p = player ?: return
         val groups = p.currentTracks.groups.filter { it.type == type }
@@ -962,39 +1210,35 @@ class MainActivity : Activity() {
         toast("Subtitle loaded")
     }
 
+    private fun showInfo() {
+        val p = player ?: return
+        val v = p.videoFormat
+        val a = p.audioFormat
+        val sb = StringBuilder("VIDEO\n")
+        if (v != null) sb.append("${v.sampleMimeType}   ${v.width} x ${v.height}   ${v.frameRate} fps\ncodec: ${v.codecs}\ncolor: ${v.colorInfo?.toString() ?: "SDR / unknown"}\n")
+        else sb.append("none (audio only or not decoded)\n")
+        sb.append("\nAUDIO\n")
+        if (a != null) sb.append("${a.sampleMimeType}   ${a.channelCount} ch   ${a.sampleRate} Hz\n") else sb.append("none\n")
+        val box = column()
+        box.addView(TextView(this).apply { text = sb.toString(); setTextColor(th.text); textSize = 13f; setTextIsSelectable(true) })
+        openSheet("Media info", box)
+    }
+
     private fun displayName(uri: Uri): String? = try {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
             ?: uri.lastPathSegment
     } catch (_: Exception) { uri.lastPathSegment }
 
-    // ---------- More menu ----------
-    private fun showMore() {
-        val opts = listOf("Audio lab (EQ, reverb)", "Picture", "Playback speed", "Sleep timer", "Aspect ratio", "Lock screen", "Picture-in-picture")
-        listSheet("More", opts) { which ->
-            when (which) {
-                0 -> showAudio()
-                1 -> showPicture()
-                2 -> showSpeed()
-                3 -> showSleep()
-                4 -> cycleAspect()
-                5 -> lockScreen()
-                6 -> if (Build.VERSION.SDK_INT >= 26) enterPictureInPictureMode(PictureInPictureParams.Builder().build())
-            }
-        }
-    }
-
     private fun showSpeed() {
         val speeds = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
-        listSheet("Playback speed", speeds.map { "${it}x" }) {
-            speed = speeds[it]; player?.setPlaybackSpeed(speed); speedChip.text = "${speed}x"
-        }
+        listSheet("Playback speed", speeds.map { "${it}x" }) { speed = speeds[it]; player?.setPlaybackSpeed(speed) }
     }
 
     private fun showSleep() {
         val mins = intArrayOf(0, 15, 30, 60)
         listSheet("Sleep timer", listOf("Off", "15 min", "30 min", "60 min")) {
-            handler.removeCallbacks(sleepRun)
-            if (mins[it] > 0) { handler.postDelayed(sleepRun, mins[it] * 60000L); toast("Sleep timer: ${mins[it]} min") }
+            handler.removeCallbacks(sleepRun); sleepOn = false
+            if (mins[it] > 0) { sleepOn = true; handler.postDelayed(sleepRun, mins[it] * 60000L); toast("Sleep timer: ${mins[it]} min") }
         }
     }
 
@@ -1051,7 +1295,19 @@ class MainActivity : Activity() {
     }
 
     // ---------- Picture ----------
+    private fun setSurfaceMode(texture: Boolean) {
+        if (useTexture == texture) return
+        useTexture = texture
+        val p = player ?: return
+        if (texture) { sv.visibility = View.GONE; tv.visibility = View.VISIBLE; p.setVideoTextureView(tv) }
+        else { tv.visibility = View.GONE; sv.visibility = View.VISIBLE; p.setVideoSurfaceView(sv) }
+        fitVideo()
+    }
+
     private fun applyPicture() {
+        val neutral = brightness == 0f && contrast == 1f && saturation == 1f
+        setSurfaceMode(!neutral)
+        if (neutral) return
         val c = contrast
         val t = brightness + 128f * (1f - c)
         val cm = ColorMatrix(floatArrayOf(
@@ -1066,6 +1322,7 @@ class MainActivity : Activity() {
 
     private fun showPicture() {
         val box = column()
+        box.addView(note("Picture adjustments switch the video output mode. For best 4K / HDR quality keep them at default."))
         box.addView(note("BRIGHTNESS"))
         box.addView(slider(200, (brightness + 100f).toInt()) { brightness = it - 100f; applyPicture() })
         box.addView(note("CONTRAST"))
@@ -1128,6 +1385,10 @@ class MainActivity : Activity() {
     private fun am() = getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
 
+    private fun readable(t: TextView) = t.setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), 0xCC000000.toInt())
+
+    private fun lg(r: Int): Drawable = LiquidGlass(dp(r).toFloat(), th.tint, th.k)
+
     private fun fmt(ms: Long): String {
         val s = (ms / 1000).coerceAtLeast(0L)
         val h = s / 3600; val m = (s % 3600) / 60; val sec = s % 60
@@ -1139,7 +1400,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(hideOsd); handler.postDelayed(hideOsd, 800)
     }
 
-    /** Luxe glass: faint tinted fill + hairline accent rim on AMOLED black. */
+    /** Library glass: faint tinted fill + hairline accent rim on AMOLED black. */
     private fun glass(r: Int, strong: Boolean = false): GradientDrawable {
         val k = (if (strong) 1.35f else 1f) * th.k
         return GradientDrawable(
@@ -1162,11 +1423,6 @@ class MainActivity : Activity() {
         text = t; textSize = 12f; gravity = Gravity.CENTER; maxLines = 1
         setPadding(dp(14), dp(9), dp(14), dp(9)); setOnClickListener { safe { onClick() } }
         styleChip(this, false)
-    }
-
-    private fun label(t: String, onClick: () -> Unit) = TextView(this).apply {
-        text = t; setTextColor(th.text); textSize = 14f
-        setPadding(dp(10), dp(10), dp(10), dp(10)); setOnClickListener { safe { onClick() } }
     }
 
     private fun note(t: String) = TextView(this).apply {
