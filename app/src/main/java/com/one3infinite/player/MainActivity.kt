@@ -71,6 +71,8 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.ui.SubtitleView
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import java.io.File
@@ -283,6 +285,9 @@ class MainActivity : Activity() {
     private lateinit var stepL: TextView
     private lateinit var stepR: TextView
     private var effectsOn = false
+    private var themeBg: Drawable? = null
+    private var lastRendered = -1
+    private var frozenTicks = 0
     private var repeatMode = 0     // 0 off, 1 one, 2 all
     private var shuffleOn = false
     private var muted = false
@@ -357,7 +362,8 @@ class MainActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
-        window.setBackgroundDrawable(themeBgDrawable())
+        themeBg = themeBgDrawable()
+        window.setBackgroundDrawable(themeBg)
         root = FrameLayout(this)
         initActs()
         buildLibrary()
@@ -376,6 +382,10 @@ class MainActivity : Activity() {
     private fun isLight() = lumOf(th.t.bg[0]) > 0.6f
     private fun wallFile() = File(filesDir, "wall.jpg")
     private fun sheetColors(): IntArray = if (isLight()) intArrayOf(0xFFFFFFFF.toInt(), 0xFFF3ECE3.toInt()) else intArrayOf(0xFF15120E.toInt(), 0xFF050403.toInt())
+    private fun refreshBg() {
+        themeBg = themeBgDrawable()
+        if (!::playerLayer.isInitialized || playerLayer.visibility != View.VISIBLE) window.setBackgroundDrawable(themeBg)
+    }
     private fun reopenSettings() { sp.edit().putBoolean("reopen", true).apply(); recreate() }
 
     private fun themeBgDrawable(): Drawable {
@@ -422,7 +432,7 @@ class MainActivity : Activity() {
                 if (bmp != null) FileOutputStream(wallFile()).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 runOnUiThread {
                     if (sp.getInt("bgm", 0) != 3 && th.t.name != "Custom wallpaper") sp.edit().putInt("bgm", 3).apply()
-                    window.setBackgroundDrawable(themeBgDrawable()); nav(3); toast("Photo set")
+                    refreshBg(); nav(3); toast("Photo set")
                 }
             } catch (_: Throwable) { runOnUiThread { toast("Could not load photo") } }
         }
@@ -714,22 +724,22 @@ class MainActivity : Activity() {
         col.addView(sectionLabel("BACKGROUND"))
         val bgm = sp.getInt("bgm", 0)
         val br = LinearLayout(this)
-        br.addView(chip("Theme") { sp.edit().putInt("bgm", 0).apply(); window.setBackgroundDrawable(themeBgDrawable()); nav(3) }.also { styleChip(it, bgm != 3) },
+        br.addView(chip("Theme") { sp.edit().putInt("bgm", 0).apply(); refreshBg(); nav(3) }.also { styleChip(it, bgm != 3) },
             lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
-        br.addView(chip("Photo") { sp.edit().putInt("bgm", 3).apply(); window.setBackgroundDrawable(themeBgDrawable()); nav(3) }.also { styleChip(it, bgm == 3) },
+        br.addView(chip("Photo") { sp.edit().putInt("bgm", 3).apply(); refreshBg(); nav(3) }.also { styleChip(it, bgm == 3) },
             lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
         col.addView(br)
         if (bgm == 3 || th.t.name == "Custom wallpaper") {
             val pr = LinearLayout(this)
             pr.addView(chip("Choose photo") { pickPhoto() }, lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
             pr.addView(chip("Remove") {
-                wallFile().delete(); sp.edit().putInt("bgm", 0).apply(); window.setBackgroundDrawable(themeBgDrawable()); nav(3)
+                wallFile().delete(); sp.edit().putInt("bgm", 0).apply(); refreshBg(); nav(3)
             }, lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
             col.addView(pr, lp(-1, -2).apply { topMargin = dp(10) })
             col.addView(note("BLUR  (0 = clear)"))
-            col.addView(sliderEnd(30, sp.getFloat("blur", 0f).toInt()) { sp.edit().putFloat("blur", it.toFloat()).apply(); window.setBackgroundDrawable(themeBgDrawable()) })
+            col.addView(sliderEnd(30, sp.getFloat("blur", 0f).toInt()) { sp.edit().putFloat("blur", it.toFloat()).apply(); refreshBg() })
             col.addView(note("DIM  (0 = fully transparent look)"))
-            col.addView(sliderEnd(100, (sp.getFloat("dim", 0f) * 100).toInt()) { sp.edit().putFloat("dim", it / 100f).apply(); window.setBackgroundDrawable(themeBgDrawable()) })
+            col.addView(sliderEnd(100, (sp.getFloat("dim", 0f) * 100).toInt()) { sp.edit().putFloat("dim", it / 100f).apply(); refreshBg() })
         }
 
         col.addView(sectionLabel("ACCENT COLOUR"))
@@ -775,6 +785,7 @@ class MainActivity : Activity() {
         toggle("Play next automatically", "Go to the next item in the list", "autonext", true)
         toggle("Auto picture-in-picture", "Shrink video when you leave the app", "autopip", true)
         toggle("Keep playing in background", "Audio continues when you leave the app (may stop on some phones)", "bgplay", false)
+        toggle("Auto-switch to VLC engine", "If a video does not start or freezes, continue with the VLC engine", "autovlc", true)
         val sr2 = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
         sr2.addView(TextView(this).apply { text = "Seek step  (buttons, double-tap)"; textSize = 15f; setTextColor(th.text) }, lp(0, -2, 1f))
         val stepTv = TextView(this).apply { text = "${step}s"; textSize = 13f; setTextColor(th.gold) }
@@ -792,7 +803,7 @@ class MainActivity : Activity() {
         dr.addView(TextView(this).apply { text = "CHANGE"; textSize = 10f; letterSpacing = 0.15f; setTextColor(th.gold) })
         dr.setOnClickListener { showDecoder(); }
         col.addView(dr, lp(-1, -2).apply { setMargins(0, dp(4), 0, 0) })
-        col.addView(note("HW = hardware only.  HW+ = hardware with software fallback.  SW = software (FFmpeg) first. If a video is black or stuck, switch to SW. You can also change it inside the player (More > Decoder)."))
+        col.addView(note("HW = hardware only.  HW+ = hardware video + software audio (best for 4K, 10-bit, Dolby / DTS).  SW = everything in software.  VLC = VLC engine. You can also change it inside the player (More > Decoder)."))
 
         col.addView(sectionLabel("PLAYER CONTROL BAR"))
         col.addView(note("The two buttons on the left and right of the play controls."))
@@ -1080,8 +1091,8 @@ class MainActivity : Activity() {
         playerLayer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); visibility = View.GONE }
         sv = SurfaceView(this)
         tv = TextureView(this).apply { visibility = View.GONE }
-        playerLayer.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
-        playerLayer.addView(tv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        playerLayer.addView(sv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        playerLayer.addView(tv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         subs = SubtitleView(this)
         applySubSize()
         playerLayer.addView(subs, FrameLayout.LayoutParams(-1, -1))
@@ -1334,8 +1345,21 @@ class MainActivity : Activity() {
         if (abA >= 0 && abB > abA && p.currentPosition >= abB) p.seekTo(abA)
         if (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING) {
             bufTicks++
-            if (bufTicks == 16) offerVlc()
+            if (bufTicks == 20) onStuck("Video is not starting")
         } else bufTicks = 0
+        val vf = p.videoFormat
+        if (p.isPlaying && vf != null && !audioOnly && vf.width >= 640 && (vf.frameRate <= 0f || vf.frameRate >= 10f)) {
+            val c = p.videoDecoderCounters
+            if (c != null) {
+                c.ensureUpdated()
+                val rendered = c.renderedOutputBufferCount
+                if (rendered < lastRendered) frozenTicks = 0
+                else if (rendered - lastRendered < 2) frozenTicks++
+                else frozenTicks = 0
+                lastRendered = rendered
+                if (frozenTicks == 14) onStuck("Video is frozen")
+            }
+        } else { frozenTicks = 0; lastRendered = -1 }
     }
 
     @Suppress("DEPRECATION")
@@ -1376,12 +1400,13 @@ class MainActivity : Activity() {
     // ---------- Player ----------
     private fun initPlayer() {
         val m = decMode()
-        val mode = when (m) {
-            0 -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
-            2 -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-            else -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+        val rf: RenderersFactory = when (m) {
+            0 -> NextRenderersFactory(applicationContext).setEnableDecoderFallback(false)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            2 -> NextRenderersFactory(applicationContext).setEnableDecoderFallback(true)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            else -> hybridFactory()
         }
-        val rf = NextRenderersFactory(applicationContext).setEnableDecoderFallback(m != 0).setExtensionRendererMode(mode)
         val lc = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15000, 30000, 1000, 2000)
             .setTargetBufferBytes(64 * 1024 * 1024)
@@ -1408,6 +1433,33 @@ class MainActivity : Activity() {
             override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) onEnded() }
         })
         player = p
+    }
+
+    /** Video: MediaCodec hardware first (FFmpeg only as fallback). Audio: FFmpeg software first (no passthrough). */
+    private fun hybridFactory(): RenderersFactory {
+        val hard = NextRenderersFactory(applicationContext).setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        val soft = NextRenderersFactory(applicationContext).setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        return RenderersFactory { handler, videoL, audioL, textOut, metaOut ->
+            val h = hard.createRenderers(handler, videoL, audioL, textOut, metaOut)
+            val sft = soft.createRenderers(handler, videoL, audioL, textOut, metaOut)
+            val out = ArrayList<Renderer>()
+            for (r in sft) if (r.trackType == C.TRACK_TYPE_AUDIO) out.add(r)
+            for (r in h) if (r.trackType != C.TRACK_TYPE_AUDIO) out.add(r)
+            out.toTypedArray()
+        }
+    }
+
+    /** Called when video does not start or freezes: switch to the VLC engine (or offer it). */
+    private fun onStuck(reason: String) {
+        bufTicks = 0; frozenTicks = 0; lastRendered = -1
+        val u = currentUri ?: return
+        val local = u.scheme == "content" || u.scheme == "file"
+        if (sp.getBoolean("autovlc", true) && local && decMode() != 3 && sheet == null) {
+            toast("$reason - continuing with the VLC engine")
+            openVlc()
+        } else offerVlc()
     }
 
     private fun showPlayError(error: PlaybackException) {
@@ -1489,6 +1541,7 @@ class MainActivity : Activity() {
     private fun showPlayer(on: Boolean) {
         playerLayer.visibility = if (on) View.VISIBLE else View.GONE
         libLayer.visibility = if (on) View.GONE else View.VISIBLE
+        window.setBackgroundDrawable(if (on) ColorDrawable(Color.BLACK) else (themeBg ?: ColorDrawable(Color.BLACK)))
         handler.removeCallbacks(ticker)
         if (on) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1628,7 +1681,7 @@ class MainActivity : Activity() {
     private fun showDecoder() {
         listSheet("Video decoder", listOf(
             "HW   -   hardware only",
-            "HW+   -   hardware, software fallback",
+            "HW+   -   hardware video + software audio (default)",
             "SW   -   software (FFmpeg) first",
             "VLC   -   VLC engine (all formats, 4K, 10-bit)"
         )) { switchDecoder(it) }
