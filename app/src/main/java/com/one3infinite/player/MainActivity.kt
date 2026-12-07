@@ -35,7 +35,10 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.media.MediaCodec
 import android.media.MediaCodecList
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.media.audiofx.BassBoost
@@ -47,6 +50,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.os.SystemClock
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -493,7 +497,8 @@ class MainActivity : Activity() {
             Act("vlc", "VLC engine", R.drawable.ic_chip, 2, { openVlc() }),
             Act("sleep", "Sleep timer", R.drawable.ic_sleep, 2, { showSleep() }, { sleepOn }),
             Act("pip", "Picture-in-picture", R.drawable.ic_pip, 2, { enterPip() }),
-            Act("info", "Media info", R.drawable.ic_info, 2, { showInfo() })
+            Act("info", "Media info", R.drawable.ic_info, 2, { showInfo() }),
+            Act("diag", "Diagnose (why it fails)", R.drawable.ic_info, 2, { showDiagnose() })
         )
     }
 
@@ -835,6 +840,12 @@ class MainActivity : Activity() {
             col.addView(r, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
         }
 
+        col.addView(sectionLabel("TROUBLESHOOTING"))
+        val dg = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
+        dg.addView(TextView(this).apply { text = "Diagnose last played file"; textSize = 15f; setTextColor(th.text) }, lp(0, -2, 1f))
+        dg.addView(TextView(this).apply { text = "RUN"; textSize = 10f; letterSpacing = 0.15f; setTextColor(th.gold) })
+        dg.setOnClickListener { showDiagnose() }
+        col.addView(dg, lp(-1, -2).apply { setMargins(0, dp(4), 0, 0) })
         col.addView(sectionLabel("AUDIO"))
         val ar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
         ar.addView(TextView(this).apply { text = "Audio lab  (equalizer, reverb, bass)"; textSize = 15f; setTextColor(th.text) }, lp(0, -2, 1f))
@@ -1419,18 +1430,26 @@ class MainActivity : Activity() {
         p.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoW = (videoSize.width * videoSize.pixelWidthHeightRatio).toInt(); videoH = videoSize.height
+                logEv("video size ${videoW}x${videoH}")
                 fitVideo(); updateSubLine()
             }
             override fun onAudioSessionIdChanged(audioSessionId: Int) { if (effectsOn) setupEffects(audioSessionId) }
             override fun onCues(cueGroup: CueGroup) { subs.setCues(cueGroup.cues) }
             override fun onTracksChanged(tracks: Tracks) {
                 val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
+                logEv("tracks: " + tracks.groups.joinToString { g -> "t${g.type}:${g.getTrackFormat(0).sampleMimeType}" + (if (g.isSupported) "" else "(UNSUPPORTED)") })
                 if (hasVideo && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
                     toast("This device cannot decode this video. Try More > Decoder > SW or VLC engine")
                 }
             }
-            override fun onPlayerError(error: PlaybackException) { showPlayError(error) }
-            override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) onEnded() }
+            override fun onPlayerError(error: PlaybackException) { logEv("ERROR ${error.errorCodeName} ${error.message}"); showPlayError(error) }
+            override fun onPlaybackStateChanged(state: Int) {
+                logEv("state=${stateName(state)} pos=${fmt(player?.currentPosition ?: 0L)}")
+                if (state == Player.STATE_ENDED) onEnded()
+            }
+            override fun onIsLoadingChanged(isLoading: Boolean) { logEv("loading=$isLoading") }
+            override fun onRenderedFirstFrame() { logEv("FIRST VIDEO FRAME RENDERED") }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { logEv("playWhenReady=$playWhenReady") }
         })
         player = p
     }
@@ -1454,6 +1473,7 @@ class MainActivity : Activity() {
     /** Called when video does not start or freezes: switch to the VLC engine (or offer it). */
     private fun onStuck(reason: String) {
         bufTicks = 0; frozenTicks = 0; lastRendered = -1
+        logEv("STUCK: $reason")
         val u = currentUri ?: return
         val local = u.scheme == "content" || u.scheme == "file"
         if (sp.getBoolean("autovlc", true) && local && decMode() != 3 && sheet == null) {
@@ -1472,6 +1492,7 @@ class MainActivity : Activity() {
         val row = LinearLayout(this)
         row.addView(chip("Open with VLC engine") { closeSheet(false); openVlc() })
         row.addView(chip("SW decoder") { closeSheet(false); switchDecoder(2) }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        row.addView(chip("Diagnose") { closeSheet(false); showDiagnose() }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
         box.addView(row)
         openSheet("Playback error", box)
     }
@@ -1487,6 +1508,7 @@ class MainActivity : Activity() {
         val row = LinearLayout(this)
         row.addView(chip("VLC engine") { closeSheet(false); openVlc() })
         row.addView(chip("SW decoder") { closeSheet(false); switchDecoder(2) }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        row.addView(chip("Diagnose") { closeSheet(false); showDiagnose() }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
         box.addView(row)
         openSheet("Playback", box)
     }
@@ -1522,6 +1544,7 @@ class MainActivity : Activity() {
         titleView.text = t
         updateSubLine()
         val resume = if (sp.getBoolean("resume", true)) prefs.getLong(uri.toString(), 0L) else 0L
+        logEv("PLAY ${uri.lastPathSegment} mode=${decNames[decMode()]} resume=${fmt(resume)}")
         if (decMode() == 3) { startVlc(uri, t, resume); return }
         p.setMediaItem(MediaItem.fromUri(uri), resume)
         p.prepare()
@@ -1843,6 +1866,177 @@ class MainActivity : Activity() {
         val box = column()
         box.addView(TextView(this).apply { text = sb.toString(); setTextColor(th.text); textSize = 12f; setTextIsSelectable(true) })
         openSheet("Media info", box, true)
+    }
+
+    // ---------- Diagnose: finds out why a file does not play ----------
+    private val appStart = System.currentTimeMillis()
+    private val evLog = ArrayList<String>()
+
+    private fun logEv(m: String) {
+        synchronized(evLog) {
+            evLog.add("%7.1fs  %s".format((System.currentTimeMillis() - appStart) / 1000f, m))
+            if (evLog.size > 80) evLog.removeAt(0)
+        }
+    }
+
+    private fun gv(f: MediaFormat, k: String): String {
+        if (!f.containsKey(k)) return "-"
+        return try { f.getInteger(k).toString() } catch (_: Throwable) {
+            try { f.getFloat(k).toString() } catch (_: Throwable) { "?" }
+        }
+    }
+
+    private fun playerSnapshot(): String {
+        val p = player ?: return "ExoPlayer: not created\n"
+        val sb = StringBuilder("EXOPLAYER NOW\n")
+        sb.append("state=${stateName(p.playbackState)} playWhenReady=${p.playWhenReady} isPlaying=${p.isPlaying} pos=${fmt(p.currentPosition)} buffered=${fmt(p.bufferedPosition)}\n")
+        p.playerError?.let { sb.append("error=${it.errorCodeName} ${it.message}\n") }
+        val vf = p.videoFormat
+        val af = p.audioFormat
+        sb.append("video=${vf?.sampleMimeType} ${vf?.width}x${vf?.height} codecs=${vf?.codecs}\n")
+        sb.append("audio=${af?.sampleMimeType} ${af?.channelCount}ch ${af?.sampleRate}Hz\n")
+        val c = p.videoDecoderCounters
+        if (c != null) {
+            c.ensureUpdated()
+            sb.append("video decoder: inits=${c.decoderInitCount} rendered=${c.renderedOutputBufferCount} dropped=${c.droppedBufferCount} skipped=${c.skippedOutputBufferCount}\n")
+        }
+        for (g in p.currentTracks.groups) sb.append("track type ${g.type}  ${g.getTrackFormat(0).sampleMimeType}  supported=${g.isSupported}  selected=${g.isSelected}\n")
+        sb.append("\nEVENTS (oldest first)\n")
+        synchronized(evLog) { for (l in evLog) sb.append(l).append('\n') }
+        return sb.toString()
+    }
+
+    private fun showDiagnose() {
+        val u = currentUri
+        if (u == null) { toast("Play the file that fails first, then run Diagnose"); return }
+        val out = TextView(this).apply {
+            text = "Running tests on this file...\n(up to about 20 seconds)"; setTextColor(th.text); textSize = 10.5f
+            typeface = Typeface.MONOSPACE; setTextIsSelectable(true)
+        }
+        val box = column()
+        box.addView(out)
+        val row = LinearLayout(this)
+        row.addView(chip("Copy") {
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("report", out.text)); toast("Copied")
+        })
+        row.addView(chip("Share") {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, out.text.toString()), "Send report"))
+        }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        box.addView(row, lp(-2, -2).apply { topMargin = dp(10) })
+        openSheet("Diagnose", box, true)
+        val snap = playerSnapshot()
+        Thread {
+            val r = try { buildDiagnosis(u, snap) } catch (e: Throwable) { "Diagnose failed: ${e.javaClass.simpleName} ${e.message}\n$snap" }
+            runOnUiThread { out.text = r }
+        }.start()
+    }
+
+    private fun buildDiagnosis(u: Uri, snap: String): String {
+        val sb = StringBuilder()
+        sb.append("ONE3 INFINITE ${BuildConfig.VERSION_NAME}\n")
+        sb.append("Phone: ${Build.MANUFACTURER} ${Build.MODEL}   Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
+        sb.append("Chip: ${Build.HARDWARE}${if (Build.VERSION.SDK_INT >= 31) "  " + Build.SOC_MODEL else ""}\n")
+        sb.append("Decoder mode: ${decNames[decMode()]}\n")
+        val size = try { contentResolver.openFileDescriptor(u, "r")?.use { it.statSize / (1024 * 1024) } } catch (_: Throwable) { null }
+        sb.append("File: ${u.lastPathSegment}   size=${size ?: "?"} MB\n\n")
+
+        var vIdx = -1
+        var aIdx = -1
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(this, u, null)
+            sb.append("CONTAINER TRACKS: ${ex.trackCount}\n")
+            for (i in 0 until ex.trackCount) {
+                val f = ex.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: "?"
+                sb.append("#$i  $mime")
+                if (mime.startsWith("video/")) {
+                    sb.append("   ${gv(f, MediaFormat.KEY_WIDTH)}x${gv(f, MediaFormat.KEY_HEIGHT)}  fps=${gv(f, MediaFormat.KEY_FRAME_RATE)}  bitrate=${gv(f, MediaFormat.KEY_BIT_RATE)}")
+                    sb.append("\n    profile=${gv(f, MediaFormat.KEY_PROFILE)} level=${gv(f, MediaFormat.KEY_LEVEL)} transfer=${gv(f, MediaFormat.KEY_COLOR_TRANSFER)} (3=SDR, 6=HDR10, 7=HLG) standard=${gv(f, MediaFormat.KEY_COLOR_STANDARD)}")
+                    if (vIdx < 0) vIdx = i
+                } else if (mime.startsWith("audio/")) {
+                    sb.append("   ${gv(f, MediaFormat.KEY_CHANNEL_COUNT)}ch  ${gv(f, MediaFormat.KEY_SAMPLE_RATE)}Hz  lang=${if (f.containsKey(MediaFormat.KEY_LANGUAGE)) f.getString(MediaFormat.KEY_LANGUAGE) else "-"}")
+                    if (aIdx < 0) aIdx = i
+                }
+                sb.append('\n')
+            }
+        } catch (e: Throwable) {
+            sb.append("MediaExtractor FAILED: ${e.javaClass.simpleName} ${e.message}\n")
+        } finally { ex.release() }
+
+        for ((kind, idx) in listOf("VIDEO" to vIdx, "AUDIO" to aIdx)) {
+            if (idx < 0) continue
+            sb.append("\n$kind DECODERS\n")
+            val cands = ArrayList<String>()
+            val ex2 = MediaExtractor()
+            try {
+                ex2.setDataSource(this, u, null)
+                val f = ex2.getTrackFormat(idx)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: "?"
+                f.setString(MediaFormat.KEY_FRAME_RATE, null)
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                sb.append("platform would pick: ${list.findDecoderForFormat(f) ?: "NONE (no decoder accepts this exact format)"}\n")
+                for (ci in list.codecInfos) {
+                    if (ci.isEncoder || !ci.supportedTypes.any { it.equals(mime, true) }) continue
+                    val ok = try { ci.getCapabilitiesForType(mime).isFormatSupported(f) } catch (_: Throwable) { false }
+                    val hw = if (Build.VERSION.SDK_INT >= 29) (if (ci.isHardwareAccelerated) "HW" else "SW") else "?"
+                    sb.append("  ${ci.name}  $hw  accepts this file: $ok\n")
+                    if (ok) cands.add(ci.name)
+                }
+            } catch (e: Throwable) {
+                sb.append("decoder query failed: ${e.javaClass.simpleName} ${e.message}\n")
+            } finally { ex2.release() }
+            if (cands.isEmpty()) sb.append("-> no Android decoder for this track (the app needs its FFmpeg software decoder)\n")
+            for (name in cands.take(3)) sb.append(decodeTest(u, idx, name, if (kind == "VIDEO") 150 else 150, 5000L))
+        }
+        sb.append("\n").append(snap)
+        return sb.toString()
+    }
+
+    /** Feeds real samples of the file to one decoder (no screen) and counts the frames it produces. */
+    private fun decodeTest(u: Uri, idx: Int, name: String, maxFrames: Int, maxMs: Long): String {
+        val ex = MediaExtractor()
+        var codec: MediaCodec? = null
+        val t0 = SystemClock.elapsedRealtime()
+        try {
+            ex.setDataSource(this, u, null)
+            ex.selectTrack(idx)
+            val f = ex.getTrackFormat(idx)
+            val c = MediaCodec.createByCodecName(name)
+            codec = c
+            c.configure(f, null, null, 0)
+            c.start()
+            val info = MediaCodec.BufferInfo()
+            var frames = 0
+            var inEos = false
+            var first = -1L
+            while (SystemClock.elapsedRealtime() - t0 < maxMs && frames < maxFrames) {
+                if (!inEos) {
+                    val ii = c.dequeueInputBuffer(5000)
+                    if (ii >= 0) {
+                        val buf = c.getInputBuffer(ii)
+                        val n = if (buf != null) ex.readSampleData(buf, 0) else -1
+                        if (n < 0) { c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inEos = true }
+                        else { c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0); ex.advance() }
+                    }
+                }
+                val oi = c.dequeueOutputBuffer(info, 5000)
+                if (oi >= 0) {
+                    if (info.size > 0) { frames++; if (first < 0) first = SystemClock.elapsedRealtime() - t0 }
+                    c.releaseOutputBuffer(oi, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                }
+            }
+            val ms = SystemClock.elapsedRealtime() - t0
+            val fps = if (ms > 0) frames * 1000f / ms else 0f
+            return "  TEST $name: ${if (frames > 0) "OK" else "NO FRAMES"}  frames=$frames in ${ms}ms (${"%.1f".format(fps)} fps)  first frame after ${first}ms\n"
+        } catch (e: Throwable) {
+            return "  TEST $name: FAILED  ${e.javaClass.simpleName}: ${e.message}\n"
+        } finally {
+            try { codec?.stop() } catch (_: Throwable) { }
+            try { codec?.release() } catch (_: Throwable) { }
+            ex.release()
+        }
     }
 
     private fun displayName(uri: Uri): String? = try {
