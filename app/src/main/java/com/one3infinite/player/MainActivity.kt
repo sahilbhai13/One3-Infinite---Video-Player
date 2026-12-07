@@ -292,6 +292,8 @@ class MainActivity : Activity() {
     private var themeBg: Drawable? = null
     private var lastRendered = -1
     private var frozenTicks = 0
+    private var firstFrameSeen = false
+    private var noPicTicks = 0
     private var repeatMode = 0     // 0 off, 1 one, 2 all
     private var shuffleOn = false
     private var muted = false
@@ -1358,6 +1360,11 @@ class MainActivity : Activity() {
             bufTicks++
             if (bufTicks == 20) onStuck("Video is not starting")
         } else bufTicks = 0
+        if (p.playWhenReady && p.playbackState == Player.STATE_READY && !audioOnly && !firstFrameSeen &&
+            p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+            noPicTicks++
+            if (noPicTicks == 10) onStuck("No picture (video not showing)")
+        } else noPicTicks = 0
         val vf = p.videoFormat
         if (p.isPlaying && vf != null && !audioOnly && vf.width >= 640 && (vf.frameRate <= 0f || vf.frameRate >= 10f)) {
             val c = p.videoDecoderCounters
@@ -1456,7 +1463,7 @@ class MainActivity : Activity() {
                 if (state == Player.STATE_ENDED) onEnded()
             }
             override fun onIsLoadingChanged(isLoading: Boolean) { logEv("loading=$isLoading") }
-            override fun onRenderedFirstFrame() { logEv("FIRST VIDEO FRAME RENDERED") }
+            override fun onRenderedFirstFrame() { firstFrameSeen = true; noPicTicks = 0; logEv("FIRST VIDEO FRAME RENDERED") }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { logEv("playWhenReady=$playWhenReady") }
         })
         player = p
@@ -1480,7 +1487,7 @@ class MainActivity : Activity() {
 
     /** Called when video does not start or freezes: switch to the VLC engine (or offer it). */
     private fun onStuck(reason: String) {
-        bufTicks = 0; frozenTicks = 0; lastRendered = -1
+        bufTicks = 0; frozenTicks = 0; lastRendered = -1; noPicTicks = 0
         logEv("STUCK: $reason")
         val u = currentUri ?: return
         val local = u.scheme == "content" || u.scheme == "file"
@@ -1548,6 +1555,7 @@ class MainActivity : Activity() {
         savePos()
         currentUri = uri
         zoom = 1f; videoW = 0; videoH = 0; abA = -1L; abB = -1L
+        firstFrameSeen = false; noPicTicks = 0
         val t = title ?: displayName(uri) ?: "Media"
         titleView.text = t
         updateSubLine()
@@ -1901,7 +1909,7 @@ class MainActivity : Activity() {
         p.playerError?.let { sb.append("error=${it.errorCodeName} ${it.message}\n") }
         val vf = p.videoFormat
         val af = p.audioFormat
-        sb.append("video=${vf?.sampleMimeType} ${vf?.width}x${vf?.height} codecs=${vf?.codecs}\n")
+        sb.append("video=${vf?.sampleMimeType} ${vf?.width}x${vf?.height} codecs=${vf?.codecs} color=${vf?.colorInfo}\n")
         sb.append("audio=${af?.sampleMimeType} ${af?.channelCount}ch ${af?.sampleRate}Hz\n")
         val c = p.videoDecoderCounters
         if (c != null) {
@@ -1948,11 +1956,15 @@ class MainActivity : Activity() {
         val size = try { contentResolver.openFileDescriptor(u, "r")?.use { it.statSize / (1024 * 1024) } } catch (_: Throwable) { null }
         sb.append("File: ${u.lastPathSegment}   size=${size ?: "?"} MB\n\n")
 
+        sb.append(readTest(u)).append('\n')
+        sb.append(hevcCaps()).append('\n')
         var vIdx = -1
         var aIdx = -1
         val ex = MediaExtractor()
         try {
+            val tEx = SystemClock.elapsedRealtime()
             ex.setDataSource(this, u, null)
+            sb.append("MediaExtractor opened in ${SystemClock.elapsedRealtime() - tEx} ms\n")
             sb.append("CONTAINER TRACKS: ${ex.trackCount}\n")
             for (i in 0 until ex.trackCount) {
                 val f = ex.getTrackFormat(i)
@@ -1998,6 +2010,56 @@ class MainActivity : Activity() {
             for (name in cands.take(3)) sb.append(decodeTest(u, idx, name, if (kind == "VIDEO") 150 else 150, 5000L))
         }
         sb.append("\n").append(snap)
+        return sb.toString()
+    }
+
+    /** Checks how fast the file can be read and which container it really is (first 8 bytes). */
+    private fun readTest(u: Uri): String {
+        val sb = StringBuilder("FILE READ TEST\n")
+        try {
+            contentResolver.openFileDescriptor(u, "r")?.use { pfd ->
+                val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
+                val size = ch.size()
+                val buf = java.nio.ByteBuffer.allocate(1024 * 1024)
+                val t0 = SystemClock.elapsedRealtime()
+                val n = ch.read(buf, 0L)
+                val ms = SystemClock.elapsedRealtime() - t0
+                val a = buf.array()
+                val hex = (0 until minOf(8, maxOf(n, 0))).joinToString(" ") { "%02X".format(a[it]) }
+                val kind = when {
+                    n >= 4 && a[0] == 0x1A.toByte() && a[1] == 0x45.toByte() && a[2] == 0xDF.toByte() && a[3] == 0xA3.toByte() -> "MKV/WebM"
+                    n >= 8 && a[4] == 'f'.code.toByte() && a[5] == 't'.code.toByte() && a[6] == 'y'.code.toByte() && a[7] == 'p'.code.toByte() -> "MP4/MOV"
+                    else -> "unknown"
+                }
+                sb.append("size=${size / 1024 / 1024} MB  header=$hex  container=$kind\n")
+                sb.append("read first 1 MB: ${ms} ms (got $n bytes)\n")
+                buf.clear()
+                val t1 = SystemClock.elapsedRealtime()
+                val n2 = ch.read(buf, maxOf(0L, size - 1024 * 1024))
+                sb.append("read last 1 MB: ${SystemClock.elapsedRealtime() - t1} ms (got $n2 bytes)\n")
+            } ?: sb.append("could not open file\n")
+        } catch (e: Throwable) {
+            sb.append("read test FAILED: ${e.javaClass.simpleName} ${e.message}\n")
+        }
+        return sb.toString()
+    }
+
+    /** Lists every HEVC decoder on the phone with its profiles (2 = Main10, 4096 = Main10 HDR10, 8192 = HDR10+). */
+    private fun hevcCaps(): String {
+        val sb = StringBuilder("HEVC DECODERS ON THIS PHONE\n")
+        try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            for (ci in list.codecInfos) {
+                if (ci.isEncoder || !ci.supportedTypes.any { it.equals("video/hevc", true) }) continue
+                val caps = ci.getCapabilitiesForType("video/hevc")
+                val prof = caps.profileLevels.map { it.profile }.distinct().joinToString(",")
+                val vc = caps.videoCapabilities
+                val hw = if (Build.VERSION.SDK_INT >= 29) (if (ci.isHardwareAccelerated) "HW" else "SW") else "?"
+                sb.append("  ${ci.name}  $hw  profiles=$prof  max=${vc.supportedWidths.upper}x${vc.supportedHeights.upper}\n")
+            }
+        } catch (e: Throwable) {
+            sb.append("  query failed: ${e.javaClass.simpleName} ${e.message}\n")
+        }
         return sb.toString()
     }
 
