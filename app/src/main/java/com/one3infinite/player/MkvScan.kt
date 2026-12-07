@@ -5,7 +5,7 @@ import java.nio.channels.FileChannel
 
 /** Reads only the top-level layout of an MKV file (no decoding) to show why a player may struggle with it. */
 object MkvScan {
-    private class El(val id: Long, val dataStart: Long, val size: Long)
+    internal class El(val id: Long, val dataStart: Long, val size: Long)
 
     private val names: Map<Long, String> = mapOf(
         0x1A45DFA3L to "EBML", 0x18538067L to "Segment", 0x114D9B74L to "SeekHead", 0x1549A966L to "Info",
@@ -13,7 +13,7 @@ object MkvScan {
         0x1941A469L to "Attachments", 0x1043A770L to "Chapters", 0xECL to "Void"
     )
 
-    private fun el(ch: FileChannel, pos: Long, limit: Long): El? {
+    internal fun el(ch: FileChannel, pos: Long, limit: Long): El? {
         if (pos < 0 || pos >= limit) return null
         val buf = ByteBuffer.allocate(16)
         val n = ch.read(buf, pos)
@@ -36,13 +36,13 @@ object MkvScan {
         return El(id, pos + idLen + sLen, if (allOnes) -1L else sv)
     }
 
-    private fun readBytes(ch: FileChannel, pos: Long, len: Int): ByteArray {
+    internal fun readBytes(ch: FileChannel, pos: Long, len: Int): ByteArray {
         val buf = ByteBuffer.allocate(maxOf(len, 0))
         ch.read(buf, pos)
         return buf.array()
     }
 
-    private fun readUInt(ch: FileChannel, e: El): Long {
+    internal fun readUInt(ch: FileChannel, e: El): Long {
         if (e.size < 1 || e.size > 8) return -1L
         var v = 0L
         for (b in readBytes(ch, e.dataStart, e.size.toInt())) v = (v shl 8) or (b.toLong() and 0xFF)
@@ -51,7 +51,7 @@ object MkvScan {
 
     private fun mb(x: Long): String = if (x >= 1048576L) "%.1fMB".format(x / 1048576.0) else "${x}B"
 
-    private fun children(ch: FileChannel, start: Long, end: Long, max: Int, cb: (El) -> Unit) {
+    internal fun children(ch: FileChannel, start: Long, end: Long, max: Int, cb: (El) -> Unit) {
         var pos = start
         var guard = 0
         while (pos < end && guard++ < max) {

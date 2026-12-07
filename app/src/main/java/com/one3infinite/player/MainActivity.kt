@@ -74,7 +74,9 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.ui.SubtitleView
@@ -248,6 +250,10 @@ class MainActivity : Activity() {
     private var player: ExoPlayer? = null
     private val handler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(2)
+    private val vlc = VlcInline(this)
+    private val fixPlans = HashMap<String, MkvFix.Plan>()
+    private val fixChecked = HashSet<String>()
+    private var playToken = 0
     private val thumbs = LruCache<String, Bitmap>(80)
     private lateinit var prefs: SharedPreferences   // resume positions
     private lateinit var sp: SharedPreferences      // settings, favourites, streams, crash
@@ -1127,8 +1133,8 @@ class MainActivity : Activity() {
                 override fun onStartTrackingTouch(s: SeekBar?) { dragging = true; handler.removeCallbacks(hideUi) }
                 override fun onStopTrackingTouch(s: SeekBar?) {
                     dragging = false
-                    val d = player?.duration ?: 0L
-                    if (d > 0 && seekOk()) player?.seekTo(d * (s?.progress ?: 0) / 1000)
+                    val d = curDur()
+                    if (d > 0 && seekOk()) seekToMs(d * (s?.progress ?: 0) / 1000)
                     scheduleHide()
                 }
             })
@@ -1147,7 +1153,7 @@ class MainActivity : Activity() {
         btnRow.addView(iconBtn(android.R.drawable.ic_media_previous, th.text) { playRelative(-1) }, lp(0, dp(42), 1f))
         btnRow.addView(seek10(false), lp(0, dp(42), 1f))
         playBtn = iconBtn(android.R.drawable.ic_media_play, th.onGold) {
-            player?.let {
+            if (vlc.active) vlc.toggle() else player?.let {
                 if (it.playWhenReady && it.playbackState != Player.STATE_ENDED) it.pause()
                 else { if (it.playbackState == Player.STATE_ENDED) it.seekTo(0); it.play() }
             }
@@ -1252,7 +1258,7 @@ class MainActivity : Activity() {
                 when {
                     e.x < w / 3f -> seekBy(-step * 1000L)
                     e.x > w * 2f / 3f -> seekBy(step * 1000L)
-                    else -> player?.let { if (it.isPlaying) it.pause() else it.play() }
+                    else -> if (vlc.active) vlc.toggle() else player?.let { if (it.isPlaying) it.pause() else it.play() }
                 }
                 return true
             }
@@ -1264,7 +1270,7 @@ class MainActivity : Activity() {
                 val h = playerLayer.height.toFloat()
                 if (gMode == 0) {
                     gMode = if (Math.abs(e2.x - e1.x) > Math.abs(e2.y - e1.y)) 1 else if (e1.x < w / 2f) 2 else 3
-                    gStart = p.currentPosition; gTarget = gStart
+                    gStart = curPos(); gTarget = gStart
                     if (gMode == 3) volAcc = am().getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
                     if (gMode == 2) {
                         val lp = window.attributes
@@ -1273,7 +1279,7 @@ class MainActivity : Activity() {
                 }
                 when (gMode) {
                     1 -> {
-                        val dur = p.duration.coerceAtLeast(0L)
+                        val dur = curDur()
                         val delta = ((e2.x - e1.x) / w * 90000f).toLong()
                         gTarget = (gStart + delta).coerceIn(0L, dur)
                         osd("${fmt(gTarget)}   (${if (delta >= 0) "+" else "-"}${Math.abs(delta) / 1000}s)")
@@ -1298,7 +1304,7 @@ class MainActivity : Activity() {
             sgd.onTouchEvent(ev)
             if (!sgd.isInProgress) gd.onTouchEvent(ev)
             if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
-                if (gMode == 1 && seekOk()) player?.seekTo(gTarget)
+                if (gMode == 1 && seekOk()) seekToMs(gTarget)
                 gMode = 0
             }
             true
@@ -1345,8 +1351,51 @@ class MainActivity : Activity() {
 
     private fun scheduleHide() { handler.removeCallbacks(hideUi); handler.postDelayed(hideUi, 4000) }
 
+    private fun updateVlcProgress() {
+        val t = vlc.time()
+        val dur = vlc.length()
+        if (!dragging) {
+            if (dur > 0) seek.progress = (t * 1000 / dur).toInt()
+            posTv.text = fmt(t)
+        }
+        durTv.text = if (dur > 0) fmt(dur) else "--:--"
+        playBtn.setImageResource(if (vlc.isPlaying()) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
+    }
+
+    private fun curPos(): Long = if (vlc.active) vlc.time() else (player?.currentPosition ?: 0L)
+    private fun curDur(): Long = if (vlc.active) vlc.length() else (player?.duration ?: 0L).coerceAtLeast(0L)
+    private fun seekToMs(ms: Long) { if (vlc.active) vlc.seekTo(ms) else player?.seekTo(ms) }
+
+    private fun startVlcInline(uri: Uri, pos: Long) {
+        player?.stop()
+        player?.clearMediaItems()
+        sv.visibility = View.GONE
+        tv.visibility = View.GONE
+        currentUri = uri
+        vlc.onEnded = { runOnUiThread { onEnded() } }
+        vlc.onProblem = { m -> runOnUiThread { toast(m) } }
+        vlc.start(playerLayer, uri, pos)
+        vlc.aspect(aspectMode)
+        showPlayer(true)
+        setUiVisible(true)
+    }
+
+    private fun stopVlcInline() {
+        if (!vlc.active) return
+        vlc.stop()
+        if (useTexture) tv.visibility = View.VISIBLE else sv.visibility = View.VISIBLE
+    }
+
+    private fun showVlcTracks(type: Int, title: String) {
+        val isText = type == C.TRACK_TYPE_TEXT
+        val list = if (isText) vlc.spuTracks() else vlc.audioTracks()
+        if (list.isEmpty()) { toast("No tracks"); return }
+        listSheet(title, list.map { it.second }) { which -> if (isText) vlc.setSpu(list[which].first) else vlc.setAudio(list[which].first) }
+    }
+
     private fun updateProgress() {
         val p = player ?: return
+        if (vlc.active) { updateVlcProgress(); return }
         val dur = p.duration
         if (!dragging) {
             if (dur > 0) seek.progress = (p.currentPosition * 1000 / dur).toInt()
@@ -1531,14 +1580,8 @@ class MainActivity : Activity() {
 
     private fun openVlc() {
         val u = currentUri ?: run { toast("Play a video first"); return }
-        val pos = player?.currentPosition ?: 0L
-        player?.stop()
-        player?.clearMediaItems()
-        startVlc(u, titleView.text.toString(), pos)
-    }
-
-    private fun startVlc(uri: Uri, t: String, pos: Long) {
-        startActivity(Intent(this, VlcActivity::class.java).setData(uri).putExtra("pos", pos).putExtra("title", t))
+        if (vlc.active) return
+        startVlcInline(u, player?.currentPosition ?: 0L)
     }
 
     private fun onEnded() {
@@ -1563,11 +1606,47 @@ class MainActivity : Activity() {
         updateSubLine()
         val resume = if (sp.getBoolean("resume", true)) prefs.getLong(uri.toString(), 0L) else 0L
         logEv("PLAY ${uri.lastPathSegment} mode=${decNames[decMode()]} resume=${fmt(resume)}")
-        if (decMode() == 3) { startVlc(uri, t, resume); return }
-        p.setMediaItem(MediaItem.fromUri(uri), resume)
+        stopVlcInline()
+        val token = ++playToken
+        if (decMode() == 3) { startVlcInline(uri, resume); return }
+        val key = uri.toString()
+        if (fixChecked.contains(key) || !(uri.scheme == "content" || uri.scheme == "file")) {
+            startExo(uri, resume)
+        } else {
+            showPlayer(true)
+            pool.execute {
+                val plan = try { analyzeFix(uri) } catch (_: Throwable) { null }
+                runOnUiThread {
+                    fixChecked.add(key)
+                    if (plan != null) { fixPlans[key] = plan; logEv("MKV header repaired (tracks were at the end of the file)") }
+                    if (token == playToken && currentUri == uri) startExo(uri, resume)
+                }
+            }
+        }
+    }
+
+    private fun analyzeFix(uri: Uri): MkvFix.Plan? {
+        contentResolver.openFileDescriptor(uri, "r")?.use { f ->
+            return MkvFix.analyze(java.io.FileInputStream(f.fileDescriptor).channel)
+        }
+        return null
+    }
+
+    private fun startExo(uri: Uri, resume: Long) {
+        val p = player ?: return
+        setItem(p, uri, resume)
         p.prepare()
         p.playWhenReady = true
         showPlayer(true)
+    }
+
+    /** Hands ExoPlayer the file, through the repaired virtual header when this file needs it. */
+    private fun setItem(p: ExoPlayer, uri: Uri, pos: Long, item: MediaItem = MediaItem.fromUri(uri)) {
+        val plan = fixPlans[uri.toString()]
+        if (plan != null) {
+            val factory = DataSource.Factory { PatchedDataSource(applicationContext, plan, uri) }
+            p.setMediaSource(DefaultMediaSourceFactory(factory).createMediaSource(item), pos)
+        } else p.setMediaItem(item, pos)
     }
 
     private fun playRelative(d: Int) {
@@ -1596,14 +1675,17 @@ class MainActivity : Activity() {
     }
 
     private fun backToLibrary() {
-        savePos(); player?.pause(); locked = false; showPlayer(false)
+        savePos(); player?.pause(); stopVlcInline(); locked = false; showPlayer(false)
         if (hasPerm()) loadLibrary()
     }
 
     private fun savePos() {
         val u = currentUri ?: return
-        val p = player ?: return
-        val pos = p.currentPosition; val dur = p.duration
+        val vA = vlc.active
+        val p = player
+        if (!vA && p == null) return
+        val pos = if (vA) vlc.time() else p!!.currentPosition
+        val dur = if (vA) vlc.length() else p!!.duration
         if (pos > 5000 && (dur <= 0 || pos < dur * 95 / 100)) prefs.edit().putLong(u.toString(), pos).apply()
         else prefs.edit().remove(u.toString()).apply()
     }
@@ -1660,6 +1742,7 @@ class MainActivity : Activity() {
     }
 
     private fun seekBy(ms: Long) {
+        if (vlc.active) { vlc.seekTo(vlc.time() + ms); osd(if (ms > 0) "+${ms / 1000}s" else "${ms / 1000}s"); return }
         val p = player ?: return
         if (!seekOk()) return
         val dur = p.duration.coerceAtLeast(0L)
@@ -1685,6 +1768,7 @@ class MainActivity : Activity() {
     }
 
     private fun fitVideo() {
+        if (vlc.active) { vlc.aspect(aspectMode); return }
         val cw = playerLayer.width; val ch = playerLayer.height
         if (videoW == 0 || videoH == 0 || cw == 0 || ch == 0) return
         var nw: Int; var nh: Int
@@ -1743,14 +1827,15 @@ class MainActivity : Activity() {
         updateSubLine()
         if (m == 3) { if (playerLayer.visibility == View.VISIBLE) openVlc() else toast("VLC engine will be used for new videos"); return }
         val uri = currentUri
-        val pos = player?.currentPosition ?: 0L
+        val pos = if (vlc.active) vlc.time() else (player?.currentPosition ?: 0L)
         val inPlayer = playerLayer.visibility == View.VISIBLE
+        stopVlcInline()
         player?.release(); player = null
         initPlayer()
         toast("Decoder: ${decNames[m]}")
         val p = player
         if (inPlayer && uri != null && p != null) {
-            p.setMediaItem(MediaItem.fromUri(uri), pos); p.prepare(); p.playWhenReady = true
+            setItem(p, uri, pos); p.prepare(); p.playWhenReady = true
         }
     }
 
@@ -1815,6 +1900,7 @@ class MainActivity : Activity() {
 
     // ---------- Tracks, subtitles, info ----------
     private fun showTracks(type: Int, title: String) {
+        if (vlc.active) { showVlcTracks(type, title); return }
         val p = player ?: return
         val groups = p.currentTracks.groups.filter { it.type == type }
         val names = ArrayList<String>()
@@ -1848,7 +1934,9 @@ class MainActivity : Activity() {
         }
         val cfg = MediaItem.SubtitleConfiguration.Builder(sub).setMimeType(mime).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
         val pos = p.currentPosition
-        p.setMediaItem(cur.buildUpon().setSubtitleConfigurations(listOf(cfg)).build(), pos)
+        val newItem = cur.buildUpon().setSubtitleConfigurations(listOf(cfg)).build()
+        val cu = currentUri
+        if (cu != null) setItem(p, cu, pos, newItem) else p.setMediaItem(newItem, pos)
         p.prepare()
         toast("Subtitle loaded")
     }
@@ -2130,7 +2218,7 @@ class MainActivity : Activity() {
 
     private fun showSpeed() {
         val speeds = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
-        listSheet("Playback speed", speeds.map { "${it}x" }) { speed = speeds[it]; player?.setPlaybackSpeed(speed) }
+        listSheet("Playback speed", speeds.map { "${it}x" }) { speed = speeds[it]; if (vlc.active) vlc.setRate(speed) else player?.setPlaybackSpeed(speed) }
     }
 
     private fun showSleep() {
@@ -2367,13 +2455,14 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         savePos()
-        if (!isInPictureInPictureMode && !sp.getBoolean("bgplay", false)) player?.pause()
+        if (!isInPictureInPictureMode && !sp.getBoolean("bgplay", false)) { player?.pause(); vlc.pause() }
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         releaseEffects()
         player?.release(); player = null
+        vlc.stop()
         pool.shutdown()
         super.onDestroy()
     }
