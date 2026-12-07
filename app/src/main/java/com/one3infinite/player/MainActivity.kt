@@ -1128,7 +1128,7 @@ class MainActivity : Activity() {
                 override fun onStopTrackingTouch(s: SeekBar?) {
                     dragging = false
                     val d = player?.duration ?: 0L
-                    if (d > 0) player?.seekTo(d * (s?.progress ?: 0) / 1000)
+                    if (d > 0 && seekOk()) player?.seekTo(d * (s?.progress ?: 0) / 1000)
                     scheduleHide()
                 }
             })
@@ -1298,7 +1298,7 @@ class MainActivity : Activity() {
             sgd.onTouchEvent(ev)
             if (!sgd.isInProgress) gd.onTouchEvent(ev)
             if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
-                if (gMode == 1) player?.seekTo(gTarget)
+                if (gMode == 1 && seekOk()) player?.seekTo(gTarget)
                 gMode = 0
             }
             true
@@ -1460,6 +1460,7 @@ class MainActivity : Activity() {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 logEv("state=${stateName(state)} pos=${fmt(player?.currentPosition ?: 0L)}")
+                if (state == Player.STATE_READY) logEv("seekable=${player?.isCurrentMediaItemSeekable} duration=${player?.duration}ms")
                 if (state == Player.STATE_ENDED) onEnded()
             }
             override fun onIsLoadingChanged(isLoading: Boolean) { logEv("loading=$isLoading") }
@@ -1531,7 +1532,8 @@ class MainActivity : Activity() {
     private fun openVlc() {
         val u = currentUri ?: run { toast("Play a video first"); return }
         val pos = player?.currentPosition ?: 0L
-        player?.pause()
+        player?.stop()
+        player?.clearMediaItems()
         startVlc(u, titleView.text.toString(), pos)
     }
 
@@ -1649,8 +1651,17 @@ class MainActivity : Activity() {
         if (isInPictureInPictureMode) setUiVisible(false)
     }
 
+    /** Files without a seek index cannot be seeked by ExoPlayer (it would restart from 0:00). */
+    private fun seekOk(): Boolean {
+        val p = player ?: return false
+        if (p.playbackState != Player.STATE_READY || p.isCurrentMediaItemSeekable) return true
+        toast("This file has no seek index. Use More > VLC engine to seek.")
+        return false
+    }
+
     private fun seekBy(ms: Long) {
         val p = player ?: return
+        if (!seekOk()) return
         val dur = p.duration.coerceAtLeast(0L)
         p.seekTo((p.currentPosition + ms).coerceIn(0L, dur))
         osd(if (ms > 0) "+${ms / 1000}s" else "${ms / 1000}s")
@@ -2037,6 +2048,9 @@ class MainActivity : Activity() {
                 val t1 = SystemClock.elapsedRealtime()
                 val n2 = ch.read(buf, maxOf(0L, size - 1024 * 1024))
                 sb.append("read last 1 MB: ${SystemClock.elapsedRealtime() - t1} ms (got $n2 bytes)\n")
+                if (kind == "MKV/WebM") {
+                    try { sb.append(MkvScan.scan(ch)) } catch (e: Throwable) { sb.append("MKV scan failed: ${e.javaClass.simpleName} ${e.message}\n") }
+                }
             } ?: sb.append("could not open file\n")
         } catch (e: Throwable) {
             sb.append("read test FAILED: ${e.javaClass.simpleName} ${e.message}\n")

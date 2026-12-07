@@ -171,7 +171,7 @@ class VlcActivity : Activity() {
     private fun schedule() { handler.removeCallbacks(hideRun); handler.postDelayed(hideRun, 4000) }
 
     private fun startPlayback(uri: Uri) {
-        val args = arrayListOf("--file-caching=3000", "--avcodec-skiploopfilter=0")
+        val args = arrayListOf("--file-caching=3000")
         val l = LibVLC(this, args)
         lib = l
         val p = MediaPlayer(l)
@@ -179,7 +179,9 @@ class VlcActivity : Activity() {
         val vout = p.getVLCVout()
         vout.setVideoView(sv)
         vout.attachViews()
-        sv.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ -> vout.setWindowSize(right - left, bottom - top) }
+        sv.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            if (mp != null && right > left && bottom > top) try { vout.setWindowSize(right - left, bottom - top) } catch (_: Throwable) { }
+        }
         val m = if (uri.scheme == "content") {
             val f = contentResolver.openFileDescriptor(uri, "r")
             pfd = f
@@ -258,12 +260,20 @@ class VlcActivity : Activity() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         val p = mp
+        val l = lib
+        val f = pfd
+        mp = null; lib = null; pfd = null
         if (p != null) {
-            try { p.stop(); p.getVLCVout().detachViews(); p.release() } catch (_: Throwable) { }
+            try { p.setEventListener(null) } catch (_: Throwable) { }
+            try { p.getVLCVout().detachViews() } catch (_: Throwable) { }
         }
-        try { lib?.release() } catch (_: Throwable) { }
-        try { pfd?.close() } catch (_: Throwable) { }
-        mp = null; lib = null
+        // stop/release can block for a while; do it off the UI thread so the app does not freeze
+        Thread {
+            try { p?.stop() } catch (_: Throwable) { }
+            try { p?.release() } catch (_: Throwable) { }
+            try { l?.release() } catch (_: Throwable) { }
+            try { f?.close() } catch (_: Throwable) { }
+        }.start()
         super.onDestroy()
     }
 }
