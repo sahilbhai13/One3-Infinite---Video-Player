@@ -375,7 +375,7 @@ class MainActivity : Activity() {
     private fun lumOf(c: Int) = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
     private fun isLight() = lumOf(th.t.bg[0]) > 0.6f
     private fun wallFile() = File(filesDir, "wall.jpg")
-    private fun sheetColors() = if (isLight()) intArrayOf(0xFFFFFFFF.toInt(), 0xFFF3ECE3.toInt()) else sheetColors()
+    private fun sheetColors(): IntArray = if (isLight()) intArrayOf(0xFFFFFFFF.toInt(), 0xFFF3ECE3.toInt()) else intArrayOf(0xFF15120E.toInt(), 0xFF050403.toInt())
     private fun reopenSettings() { sp.edit().putBoolean("reopen", true).apply(); recreate() }
 
     private fun themeBgDrawable(): Drawable {
