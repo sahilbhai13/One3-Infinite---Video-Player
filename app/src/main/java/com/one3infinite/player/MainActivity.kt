@@ -1420,7 +1420,7 @@ class MainActivity : Activity() {
         }
         val lc = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15000, 30000, 1000, 2000)
-            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setTargetBufferBytes(128 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
         val p = ExoPlayer.Builder(this, rf).setLoadControl(lc).build()
@@ -1439,10 +1439,18 @@ class MainActivity : Activity() {
                 val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
                 logEv("tracks: " + tracks.groups.joinToString { g -> "t${g.type}:${g.getTrackFormat(0).sampleMimeType}" + (if (g.isSupported) "" else "(UNSUPPORTED)") })
                 if (hasVideo && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
-                    toast("This device cannot decode this video. Try More > Decoder > SW or VLC engine")
+                    offerVlc()
                 }
             }
-            override fun onPlayerError(error: PlaybackException) { logEv("ERROR ${error.errorCodeName} ${error.message}"); showPlayError(error) }
+            override fun onPlayerError(error: PlaybackException) {
+                logEv("ERROR ${error.errorCodeName} ${error.message}")
+                val decoderIssue = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                if (decoderIssue && currentUri != null && decMode() != 3) { toast("Switching to VLC engine for this video"); openVlc() }
+                else showPlayError(error)
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 logEv("state=${stateName(state)} pos=${fmt(player?.currentPosition ?: 0L)}")
                 if (state == Player.STATE_ENDED) onEnded()

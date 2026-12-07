@@ -171,7 +171,7 @@ class VlcActivity : Activity() {
     private fun schedule() { handler.removeCallbacks(hideRun); handler.postDelayed(hideRun, 4000) }
 
     private fun startPlayback(uri: Uri) {
-        val args = arrayListOf("--no-drop-late-frames", "--no-skip-frames", "--file-caching=1500")
+        val args = arrayListOf("--file-caching=3000", "--avcodec-skiploopfilter=0")
         val l = LibVLC(this, args)
         lib = l
         val p = MediaPlayer(l)
