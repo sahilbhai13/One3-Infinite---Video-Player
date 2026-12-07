@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -14,6 +15,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -27,7 +29,9 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
@@ -41,6 +45,7 @@ import android.media.audiofx.Virtualizer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -63,29 +68,118 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.SubtitleView
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 
 data class Media(val uri: Uri, val title: String, val dur: Long, val sub: String)
 data class Folder(val key: String, val name: String, val count: Int, val thumb: Uri)
 data class Entry(val title: String, val sub: String, val thumb: Uri, val folder: Folder?, val media: Media?)
 
-/** Themes: AMOLED black background with different accent / glass tints. */
-class Th(val name: String, val gold: Int, val text: Int, val muted: Int, val label: Int,
-         val tint: Int, val g1: Int, val g2: Int, val g3: Int, val onGold: Int, val k: Float = 1f)
+/** The 18 Sahil Studio themes (same colours, glass tints and rims). */
+private fun cc(v: Long): Int = v.toInt()
+private fun ia(vararg v: Long): IntArray = IntArray(v.size) { v[it].toInt() }
+
+class Th(val name: String, val bg: IntArray, val tint: IntArray, val rim: Int, val text: Int, val accent: Int,
+         val flat: Boolean = false, val neon: Boolean = false, val grad: IntArray = intArrayOf(accent, accent),
+         val studio: Boolean = false, val obsidian: Boolean = false, val luxe: Boolean = false)
 
 val THEMES = listOf(
-    Th("Luxe gold", 0xFFE8C480.toInt(), 0xFFF4ECDE.toInt(), 0xFFB9A98A.toInt(), 0xFFC9A96A.toInt(), 0xFFFFF0D2.toInt(), 0xFFF3D79B.toInt(), 0xFFE8C480.toInt(), 0xFFC99B4E.toInt(), 0xFF1A1408.toInt()),
-    Th("Obsidian glass", 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt(), 0xFFB5B5BA.toInt(), 0xFFD0D0D5.toInt(), 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt(), 0xFFE6E6EA.toInt(), 0xFFBDBDC4.toInt(), 0xFF000000.toInt(), 1.9f),
-    Th("AMOLED kesariya", 0xFFFF9933.toInt(), 0xFFFFFFFF.toInt(), 0xFFBDBDBD.toInt(), 0xFFFF9933.toInt(), 0xFFFFFFFF.toInt(), 0xFFFFB866.toInt(), 0xFFFF9933.toInt(), 0xFFD9480F.toInt(), 0xFF000000.toInt()),
-    Th("Neon night", 0xFFFF4FA3.toInt(), 0xFFFFFFFF.toInt(), 0xFFB9A8C9.toInt(), 0xFFB06CFF.toInt(), 0xFFB06CFF.toInt(), 0xFFFF4FA3.toInt(), 0xFFB06CFF.toInt(), 0xFF29D7E6.toInt(), 0xFF000000.toInt()),
-    Th("Ocean deep", 0xFF38BDF8.toInt(), 0xFFE6F6FF.toInt(), 0xFF8FB4C9.toInt(), 0xFF7DD3FC.toInt(), 0xFF38BDF8.toInt(), 0xFF22D3EE.toInt(), 0xFF38BDF8.toInt(), 0xFF3B82F6.toInt(), 0xFF001018.toInt()),
-    Th("Rose gold", 0xFFE8B4A0.toInt(), 0xFFFFF0EA.toInt(), 0xFFC9A395.toInt(), 0xFFF5C6AA.toInt(), 0xFFF5C6AA.toInt(), 0xFFF5C6AA.toInt(), 0xFFE8B4A0.toInt(), 0xFFE59AA8.toInt(), 0xFF2A1518.toInt()),
-    Th("Emerald", 0xFF34D399.toInt(), 0xFFE8FFF4.toInt(), 0xFF8FBFA9.toInt(), 0xFF6EE7B7.toInt(), 0xFF34D399.toInt(), 0xFF6EE7B7.toInt(), 0xFF34D399.toInt(), 0xFFA3E635.toInt(), 0xFF04180F.toInt())
+    Th("Luxe gold", ia(0xFF0A0908), ia(0x14FFF0D2, 0x0BFFF0D2, 0x07FFF0D2), cc(0xFFE8C480), cc(0xFFF4ECDE), cc(0xFFE8C480),
+        grad = ia(0xFFF3D79B, 0xFFE8C480, 0xFFC99B4E), luxe = true),
+    Th("Obsidian liquid glass", ia(0xFF000000), ia(0x28FFFFFF, 0x10FFFFFF, 0x06FFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF), obsidian = true),
+    Th("Liquid glass amber", ia(0xFF000000), ia(0x8CFF7A1A, 0x4D8A2B10), cc(0xFFFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF)),
+    Th("Transparent glass", ia(0xFF000000), ia(0x2EFFFFFF, 0x0FFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF)),
+    Th("Custom wallpaper", ia(0xFF000000), ia(0x33FFFFFF, 0x14FFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF)),
+    Th("Dark smoke glass", ia(0xFF0B0B0D, 0xFF22232A), ia(0x3D9AA0A6, 0x1F9AA0A6), cc(0xFFD7DAE0), cc(0xFFF1F2F4), cc(0xFFCFD3D8)),
+    Th("Minimal flat pastel", ia(0xFFF7F1EA), ia(0xE6FFFFFF, 0xE6FFFFFF), cc(0x22000000), cc(0xFF2B2B33), cc(0xFFE29A8E), flat = true),
+    Th("Aurora gradient", ia(0xFF031A2B, 0xFF0B6E5B, 0xFF5B2A86), ia(0x2EFFFFFF, 0x0FFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF), cc(0xFF7CFFCB)),
+    Th("Traditional kesariya", ia(0xFFFF9933, 0xFFD9480F), ia(0x40FFF3E0, 0x1FFFF3E0), cc(0xFFFFE0B2), cc(0xFFFFF8E1), cc(0xFF7B1E00)),
+    Th("AMOLED + kesariya", ia(0xFF000000), ia(0x14FFFFFF, 0x08FFFFFF), cc(0xFFFF9933), cc(0xFFFFFFFF), cc(0xFFFF9933)),
+    Th("Sunrise gradient", ia(0xFF1E1B4B, 0xFFD9467A, 0xFFFFB347), ia(0x33FFFFFF, 0x14FFFFFF), cc(0xFFFFFFFF), cc(0xFFFFFFFF), cc(0xFFFFE08A)),
+    Th("Midnight blue & gold", ia(0xFF050A24, 0xFF0E1A4F), ia(0x1FFFD700, 0x0AFFD700), cc(0xFFD4AF37), cc(0xFFF5E6B3), cc(0xFFD4AF37)),
+    Th("Neon night", ia(0xFF0B0B10), ia(0x22FFFFFF, 0x0AFFFFFF), cc(0xFFB06CFF), cc(0xFFFFFFFF), cc(0xFFFF4FA3),
+        neon = true, grad = ia(0xFFFF4FA3, 0xFFB06CFF, 0xFF29D7E6)),
+    Th("Ocean deep", ia(0xFF021B2B, 0xFF053B5C), ia(0x2638BDF8, 0x0F38BDF8), cc(0xFF7DD3FC), cc(0xFFE6F6FF), cc(0xFF38BDF8),
+        grad = ia(0xFF22D3EE, 0xFF3B82F6)),
+    Th("Rose gold", ia(0xFF2A1518, 0xFF4A2530), ia(0x2BF5C6AA, 0x10F5C6AA), cc(0xFFF5C6AA), cc(0xFFFFF0EA), cc(0xFFE8B4A0),
+        grad = ia(0xFFF5C6AA, 0xFFE59AA8)),
+    Th("Emerald forest", ia(0xFF04180F, 0xFF0B3D2A), ia(0x2634D399, 0x0F34D399), cc(0xFF6EE7B7), cc(0xFFE8FFF4), cc(0xFF34D399),
+        grad = ia(0xFF34D399, 0xFFA3E635)),
+    Th("Synthwave sunset", ia(0xFF140A2B, 0xFF4B1D6E, 0xFFB5367A), ia(0x2EFFFFFF, 0x10FFFFFF), cc(0xFFFF9AD5), cc(0xFFFFFFFF), cc(0xFFFF6EC7),
+        grad = ia(0xFFFF6EC7, 0xFFFFB86B)),
+    Th("Studio dark", ia(0xFF000000), ia(0xFF1C1C1E, 0xFF1C1C1E), cc(0xFF48484A), cc(0xFFFFFFFF), cc(0xFFF2F2F7), flat = true, studio = true)
 )
+
+/** Current look: theme + user accent override + glass strength. */
+class Cur(val t: Th, accOv: Int, val mul: Float) {
+    private fun lum(c: Int) = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+    val gold: Int = if (accOv != 0) accOv else t.accent
+    val text: Int = t.text
+    val muted: Int = if (t.luxe) cc(0xFFB9A98A) else A(t.text, 0.62f)
+    val label: Int = if (t.luxe) cc(0xFFC9A96A) else A(gold, 0.85f)
+    val tint: Int = (t.tint[0] and 0x00FFFFFF) or cc(0xFF000000)
+    private val gs: IntArray = if (accOv != 0) intArrayOf(accOv, accOv, accOv)
+        else if (t.grad.size == 1) intArrayOf(t.grad[0], t.grad[0], t.grad[0])
+        else intArrayOf(t.grad[0], t.grad[t.grad.size / 2], t.grad[t.grad.size - 1])
+    val g1: Int = gs[0]
+    val g2: Int = gs[1]
+    val g3: Int = gs[2]
+    val onGold: Int = if (t.luxe && accOv == 0) cc(0xFF1A1408) else if (lum(gold) > 0.58f) cc(0xFF000000) else cc(0xFFFFFFFF)
+    val k: Float = mul
+
+    fun fill(strong: Boolean): IntArray {
+        val kk = (if (strong) 1.35f else 1f) * mul
+        val white = cc(0xFFFFFFFF)
+        return when {
+            t.luxe -> intArrayOf(A(cc(0xFFFFF0D2), (0.085f * kk).coerceIn(0.02f, 0.22f)), A(cc(0xFFFFF0D2), (0.042f * kk).coerceIn(0.01f, 0.14f)))
+            t.obsidian -> intArrayOf(A(white, (0.16f * kk).coerceIn(0.03f, 0.28f)), A(white, (0.06f * kk).coerceIn(0.01f, 0.14f)), A(white, (0.03f * kk).coerceIn(0.005f, 0.08f)))
+            else -> IntArray(t.tint.size) { i -> A(t.tint[i], ((t.tint[i] ushr 24) / 255f * kk).coerceIn(0f, 1f)) }
+        }
+    }
+
+    fun rimColors(strong: Boolean): IntArray {
+        val kk = (if (strong) 1.35f else 1f) * mul
+        val white = cc(0xFFFFFFFF)
+        val rc = if (t.studio && strong) cc(0xFF8E8E93) else t.rim
+        return when {
+            t.flat -> intArrayOf(rc, rc)
+            t.luxe -> intArrayOf(A(gold, (0.32f * kk).coerceIn(0.12f, 0.55f)), A(gold, (0.18f * kk).coerceIn(0.06f, 0.35f)))
+            t.obsidian -> intArrayOf(A(white, (0.38f * kk).coerceIn(0.12f, 0.56f)), A(white, (0.12f * kk).coerceIn(0.04f, 0.22f)), A(white, (0.08f * kk).coerceIn(0.03f, 0.16f)))
+            else -> intArrayOf(A(t.rim, 0.68f), A(t.rim, 0.12f), A(t.rim, 0.32f))
+        }
+    }
+}
+
+/** Library glass: gradient tint fill with a gradient rim (same look as the Sahil Studio player). */
+class ThGlass(private val r: Float, private val fillC: IntArray, private val rimC: IntArray, private val sw: Float) : Drawable() {
+    private val fp = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rp = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = sw }
+    private val rect = RectF()
+    private val rect2 = RectF()
+    override fun onBoundsChange(b: Rect) {
+        super.onBoundsChange(b)
+        val h = b.height().toFloat()
+        rect.set(b)
+        rect2.set(b.left + sw / 2, b.top + sw / 2, b.right - sw / 2, b.bottom - sw / 2)
+        fp.shader = LinearGradient(0f, 0f, 0f, h, fillC, null, Shader.TileMode.CLAMP)
+        rp.shader = LinearGradient(0f, 0f, 0f, h, rimC, null, Shader.TileMode.CLAMP)
+    }
+    override fun draw(c: Canvas) {
+        if (rect.isEmpty) return
+        c.drawRoundRect(rect, r, r, fp)
+        c.drawRoundRect(rect2, r, r, rp)
+    }
+    override fun setAlpha(alpha: Int) { }
+    override fun setColorFilter(cf: ColorFilter?) { }
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
 
 fun A(c: Int, a: Float): Int = (c and 0x00FFFFFF) or ((a.coerceIn(0f, 1f) * 255).toInt() shl 24)
 
@@ -151,7 +245,7 @@ class MainActivity : Activity() {
     private val thumbs = LruCache<String, Bitmap>(80)
     private lateinit var prefs: SharedPreferences   // resume positions
     private lateinit var sp: SharedPreferences      // settings, favourites, streams, crash
-    private lateinit var th: Th
+    private lateinit var th: Cur
     private lateinit var acts: List<Act>
 
     private lateinit var root: FrameLayout
@@ -182,6 +276,17 @@ class MainActivity : Activity() {
     private lateinit var topIcons: LinearLayout
     private lateinit var moreBtn: ImageView
     private lateinit var subLine: TextView
+    private lateinit var decChip: TextView
+    private lateinit var quickRow: LinearLayout
+    private lateinit var morePanelHost: FrameLayout
+    private lateinit var morePanel: LinearLayout
+    private lateinit var stepL: TextView
+    private lateinit var stepR: TextView
+    private var effectsOn = false
+    private var repeatMode = 0     // 0 off, 1 one, 2 all
+    private var shuffleOn = false
+    private var muted = false
+    private var audioOnly = false
     private lateinit var topBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var osd: TextView
@@ -235,7 +340,7 @@ class MainActivity : Activity() {
     private var gTarget = 0L
     private var volAcc = 0f
     private val hideOsd = Runnable { osd.visibility = View.GONE }
-    private val hideUi = Runnable { if (!dragging && player?.playWhenReady == true) setUiVisible(false) }
+    private val hideUi = Runnable { if (!dragging && player?.playWhenReady == true && morePanelHost.visibility != View.VISIBLE) setUiVisible(false) }
     private val sleepRun = Runnable { sleepOn = false; player?.pause(); toast("Sleep timer: paused") }
     private val ticker = object : Runnable {
         override fun run() { updateProgress(); handler.postDelayed(this, 500) }
@@ -246,19 +351,81 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences("resume", Context.MODE_PRIVATE)
         sp = getSharedPreferences("settings", Context.MODE_PRIVATE)
         installCrashHandler()
-        th = THEMES[sp.getInt("theme", 0).coerceIn(0, THEMES.size - 1)]
+        th = Cur(THEMES[sp.getInt("theme", 0).coerceIn(0, THEMES.size - 1)], sp.getInt("acc", 0), sp.getFloat("glass", 1f))
         gridFolders = sp.getBoolean("gridFolders", true)
         gridVideos = sp.getBoolean("gridVideos", false)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.setBackgroundDrawable(themeBgDrawable())
+        root = FrameLayout(this)
         initActs()
         buildLibrary()
         buildPlayer()
         setContentView(root)
         initPlayer()
+        applyImmersive()
         val d = intent?.data
         if (intent?.action == Intent.ACTION_VIEW && d != null) play(d, null) else startLibrary()
+        if (sp.getBoolean("reopen", false)) { sp.edit().putBoolean("reopen", false).apply(); nav(3) }
         sp.getString("crash", null)?.let { showCrash(it) }
+    }
+
+    // ---------- Theme background / wallpaper ----------
+    private fun lumOf(c: Int) = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+    private fun isLight() = lumOf(th.t.bg[0]) > 0.6f
+    private fun wallFile() = File(filesDir, "wall.jpg")
+    private fun sheetColors() = if (isLight()) intArrayOf(0xFFFFFFFF.toInt(), 0xFFF3ECE3.toInt()) else sheetColors()
+    private fun reopenSettings() { sp.edit().putBoolean("reopen", true).apply(); recreate() }
+
+    private fun themeBgDrawable(): Drawable {
+        val t = th.t
+        val base: Drawable = if (t.bg.size == 1) ColorDrawable(t.bg[0]) else GradientDrawable(GradientDrawable.Orientation.TL_BR, t.bg)
+        val photo = sp.getInt("bgm", 0) == 3 || t.name == "Custom wallpaper"
+        if (!photo || !wallFile().exists()) return base
+        return try {
+            val dm = resources.displayMetrics
+            val bo = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(wallFile().path, bo)
+            var ss = 1
+            while (bo.outWidth / ss > 1800 || bo.outHeight / ss > 1800) ss *= 2
+            val src = BitmapFactory.decodeFile(wallFile().path, BitmapFactory.Options().apply { inSampleSize = ss }) ?: return base
+            val tr = dm.widthPixels.toFloat() / dm.heightPixels
+            val sr = src.width.toFloat() / src.height
+            val cw: Int
+            val ch: Int
+            if (sr > tr) { ch = src.height; cw = (ch * tr).toInt() } else { cw = src.width; ch = (cw / tr).toInt() }
+            var bmp = Bitmap.createBitmap(src, (src.width - cw) / 2, (src.height - ch) / 2, cw, ch)
+            val blur = sp.getFloat("blur", 0f)
+            if (blur > 0.5f) {
+                val f = 2 + (blur / 3f).toInt()
+                val small = Bitmap.createScaledBitmap(bmp, (bmp.width / f).coerceAtLeast(8), (bmp.height / f).coerceAtLeast(8), true)
+                bmp = Bitmap.createScaledBitmap(small, bmp.width, bmp.height, true)
+            }
+            LayerDrawable(arrayOf(BitmapDrawable(resources, bmp), ColorDrawable(A(Color.BLACK, sp.getFloat("dim", 0f)))))
+        } catch (_: Throwable) { base }
+    }
+
+    private fun pickPhoto() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "image/*" }
+        startActivityForResult(i, 3)
+    }
+
+    private fun savePhoto(u: Uri) {
+        pool.execute {
+            try {
+                val bo = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, bo) }
+                var ss = 1
+                while (bo.outWidth / ss > 2400 || bo.outHeight / ss > 2400) ss *= 2
+                val bmp = contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = ss }) }
+                if (bmp != null) FileOutputStream(wallFile()).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                runOnUiThread {
+                    if (sp.getInt("bgm", 0) != 3 && th.t.name != "Custom wallpaper") sp.edit().putInt("bgm", 3).apply()
+                    window.setBackgroundDrawable(themeBgDrawable()); nav(3); toast("Photo set")
+                }
+            } catch (_: Throwable) { runOnUiThread { toast("Could not load photo") } }
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -294,18 +461,26 @@ class MainActivity : Activity() {
     }
 
     // ---------- Actions (player buttons that can be arranged in Settings) ----------
+    // placement: 0 = control-bar slot, 1 = top bar, 2 = More panel, 3 = quick row
     private fun initActs() {
         acts = listOf(
             Act("audio", "Audio track", R.drawable.ic_audio, 2, { showTracks(C.TRACK_TYPE_AUDIO, "Audio track") }),
             Act("aspect", "Aspect", R.drawable.ic_aspect, 2, { cycleAspect() }),
             Act("subs", "Subtitles", R.drawable.ic_subs, 1, { showTracks(C.TRACK_TYPE_TEXT, "Subtitles") }),
             Act("pic", "Picture", R.drawable.ic_picture, 1, { showPicture() }),
-            Act("speed", "Speed", R.drawable.ic_speed, 2, { showSpeed() }, { speed != 1f }),
+            Act("speed", "Speed", R.drawable.ic_speed, 3, { showSpeed() }, { speed != 1f }),
+            Act("shot", "Screenshot", R.drawable.ic_shot, 3, { takeShot() }),
+            Act("aonly", "Audio only", R.drawable.ic_headphones, 3, { toggleAudioOnly() }, { audioOnly }),
+            Act("rotate", "Rotate screen", R.drawable.ic_rotate, 3, { rotateScreen() }),
             Act("ab", "A-B repeat", R.drawable.ic_ab, 2, { toggleAb() }, { abA >= 0 }),
             Act("lock", "Lock", R.drawable.ic_lock, 2, { lockScreen() }),
             Act("eq", "Audio lab", R.drawable.ic_eq, 2, { showAudio() }),
-            Act("dec", "Decoder (HW / HW+ / SW)", R.drawable.ic_chip, 2, { showDecoder() }),
-            Act("rotate", "Rotate screen", R.drawable.ic_rotate, 2, { rotateScreen() }),
+            Act("repeat", "Repeat", R.drawable.ic_repeat, 2, { cycleRepeat() }, { repeatMode != 0 }),
+            Act("shuffle", "Shuffle", R.drawable.ic_shuffle, 2, { toggleShuffle() }, { shuffleOn }),
+            Act("mute", "Mute", R.drawable.ic_mute, 2, { toggleMute() }, { muted }),
+            Act("subsize", "Subtitle size", R.drawable.ic_text, 2, { showSubSize() }),
+            Act("dec", "Decoder", R.drawable.ic_chip, 2, { showDecoder() }),
+            Act("vlc", "VLC engine", R.drawable.ic_chip, 2, { openVlc() }),
             Act("sleep", "Sleep timer", R.drawable.ic_sleep, 2, { showSleep() }, { sleepOn }),
             Act("pip", "Picture-in-picture", R.drawable.ic_pip, 2, { enterPip() }),
             Act("info", "Media info", R.drawable.ic_info, 2, { showInfo() })
@@ -316,10 +491,23 @@ class MainActivity : Activity() {
     private fun slotAct(side: String): Act = acts.firstOrNull { it.id == slotId(side) } ?: acts[0]
     private fun placeOf(a: Act) = if (a.id == slotId("L") || a.id == slotId("R")) 0 else sp.getInt("place_${a.id}", a.def)
 
-    private fun roundBtn(a: Act): View = ImageView(this).apply {
-        setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text)
-        background = lg(22); setPadding(dp(10), dp(10), dp(10), dp(10))
+    private fun speedLabel() = if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
+
+    private fun plainIcon(a: Act): View = ImageView(this).apply {
+        setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text); setPadding(dp(10), dp(10), dp(10), dp(10))
         setOnClickListener { safe { a.go() }; scheduleHide() }
+    }
+
+    private fun quickBtn(a: Act): View {
+        val click = View.OnClickListener { safe { a.go() }; scheduleHide() }
+        if (a.id == "speed") return TextView(this).apply {
+            text = speedLabel(); textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            setTextColor(if (a.on()) th.gold else th.text); background = lg(22); readable(this); setOnClickListener(click)
+        }
+        return ImageView(this).apply {
+            setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text)
+            background = lg(22); setPadding(dp(11), dp(11), dp(11), dp(11)); setOnClickListener(click)
+        }
     }
 
     private fun slotBtn(side: String, v: ImageView) {
@@ -329,15 +517,42 @@ class MainActivity : Activity() {
     }
 
     private fun buildBars() {
-        topIcons.removeAllViews()
-        for (a in acts) if (placeOf(a) == 1) topIcons.addView(roundBtn(a), lp(dp(44), dp(44)).apply { setMargins(dp(8), 0, 0, 0) })
-        moreBtn.visibility = if (acts.any { placeOf(it) == 2 }) View.VISIBLE else View.GONE
+        topIcons.removeAllViews(); quickRow.removeAllViews()
+        for (a in acts) if (placeOf(a) == 1) topIcons.addView(plainIcon(a), lp(dp(42), dp(44)))
+        for (a in acts) if (placeOf(a) == 3) quickRow.addView(quickBtn(a), lp(dp(44), dp(44)).apply { setMargins(0, 0, dp(10), 0) })
+        if (acts.any { placeOf(it) == 2 }) quickRow.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_expand); setColorFilter(th.text); background = lg(22); setPadding(dp(11), dp(11), dp(11), dp(11))
+            setOnClickListener { safe { toggleMorePanel() } }
+        }, lp(dp(44), dp(44)))
+        decChip.text = decNames[decMode()]
         slotBtn("L", slotL); slotBtn("R", slotR)
+        stepL.text = "$step"; stepR.text = "$step"
     }
 
-    private fun showMore() {
-        val list = acts.filter { placeOf(it) == 2 }
-        listSheet("More", list.map { it.label }) { list[it].go() }
+    private fun toggleMorePanel() {
+        if (morePanelHost.visibility == View.VISIBLE) { morePanelHost.visibility = View.GONE; return }
+        morePanel.removeAllViews()
+        morePanel.addView(note("MORE"))
+        for (rowL in acts.filter { placeOf(it) == 2 }.chunked(4)) {
+            val r = LinearLayout(this)
+            for (a in rowL) {
+                val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(2), dp(8), dp(2), dp(4)) }
+                cell.addView(ImageView(this).apply {
+                    setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text); background = lg(23); setPadding(dp(11), dp(11), dp(11), dp(11))
+                }, lp(dp(46), dp(46)))
+                cell.addView(TextView(this).apply {
+                    text = a.label; textSize = 10f; setTextColor(th.text); gravity = Gravity.CENTER; maxLines = 2
+                    setPadding(0, dp(4), 0, 0); readable(this)
+                })
+                cell.setOnClickListener { morePanelHost.visibility = View.GONE; safe { a.go() } }
+                r.addView(cell, lp(0, -2, 1f))
+            }
+            repeat(4 - rowL.size) { r.addView(View(this), lp(0, 1, 1f)) }
+            morePanel.addView(r)
+        }
+        (morePanel.layoutParams as FrameLayout.LayoutParams).topMargin = topBar.height + dp(2)
+        morePanelHost.visibility = View.VISIBLE
+        handler.removeCallbacks(hideUi)
     }
 
     // ---------- Library ----------
@@ -364,13 +579,11 @@ class MainActivity : Activity() {
     }
 
     private fun buildLibrary() {
-        libLayer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
+        libLayer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(10), dp(14), dp(6)) }
         val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        tcol.addView(TextView(this).apply {
-            text = "One3 Infinite"; textSize = 28f; setTextColor(th.text); typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        })
+        tcol.addView(TextView(this).apply { text = "One3 Infinite"; textSize = 28f; setTextColor(th.text); typeface = tfTitle() })
         tcol.addView(TextView(this).apply {
             text = "VIDEO PLAYER  \u00B7  v${BuildConfig.VERSION_NAME}"; textSize = 10f; letterSpacing = 0.18f; setTextColor(th.label)
         })
@@ -392,18 +605,19 @@ class MainActivity : Activity() {
         }
         libraryPage.addView(searchBox, lp(-1, -2).apply { setMargins(dp(14), dp(2), dp(14), dp(8)) })
 
-        val row = LinearLayout(this).apply { setPadding(dp(11), 0, dp(11), dp(6)) }
+        val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; clipToPadding = false; setPadding(dp(14), 0, dp(14), dp(8)) }
+        val row = LinearLayout(this)
         arrayOf("Folders", "Videos", "Favorites", "Stream").forEachIndexed { i, n ->
             val c = chip(n) { tab = i; folder = null; loadLibrary() }
             tabViews.add(c)
-            row.addView(c, lp(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+            row.addView(c, lp(-2, -2).apply { setMargins(0, 0, dp(8), 0) })
         }
-        libraryPage.addView(row)
+        chipScroll.addView(row)
+        libraryPage.addView(chipScroll)
 
         midRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, dp(18), dp(6)) }
         backBtn = TextView(this).apply {
-            setTextColor(th.gold); textSize = 14f; visibility = View.GONE
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            setTextColor(th.gold); textSize = 14f; visibility = View.GONE; typeface = tfTitle()
             setOnClickListener { folder = null; refreshView() }
         }
         midRow.addView(backBtn, lp(0, -2, 1f))
@@ -434,7 +648,7 @@ class MainActivity : Activity() {
             setOnItemLongClickListener { _, _, pos, _ -> onEntryLong(pos); true }
         }
         listView = ListView(this).apply {
-            divider = ColorDrawable(0); dividerHeight = dp(8)
+            divider = ColorDrawable(0); dividerHeight = dp(10)
             setPadding(dp(14), 0, dp(14), dp(12)); clipToPadding = false
             selector = ColorDrawable(0); cacheColorHint = 0; adapter = EntryAdapter(false)
             setOnItemClickListener { _, _, pos, _ -> onEntry(pos) }
@@ -451,7 +665,6 @@ class MainActivity : Activity() {
         settingsPage = ScrollView(this).apply { visibility = View.GONE }
         content.addView(settingsPage, FrameLayout.LayoutParams(-1, -1))
         libLayer.addView(content, lp(-1, 0, 1f))
-
         root.addView(libLayer, FrameLayout.LayoutParams(-1, -1))
         nav(0)
         updateTabs()
@@ -480,25 +693,68 @@ class MainActivity : Activity() {
     private fun buildSettings(): LinearLayout {
         val col = column()
         col.addView(TextView(this).apply {
-            text = "\u2039  Settings"; textSize = 22f; setTextColor(th.text); typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            text = "\u2039  Settings"; textSize = 22f; setTextColor(th.text); typeface = tfTitle()
             setPadding(0, dp(8), 0, dp(4)); setOnClickListener { nav(0) }
         })
 
         col.addView(sectionLabel("THEME"))
-        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val sr = LinearLayout(this).apply { setPadding(dp(4), dp(4), dp(4), dp(4)) }
-        THEMES.forEachIndexed { i, t ->
-            val dot = View(this).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(t.g1, t.g2, t.g3)).apply {
-                    shape = GradientDrawable.OVAL; if (t === th) setStroke(dp(3), Color.WHITE)
-                }
-                setOnClickListener { safe { sp.edit().putInt("theme", i).apply(); recreate() } }
-            }
-            sr.addView(dot, lp(dp(46), dp(46)).apply { setMargins(0, 0, dp(12), 0) })
+        val showAll = sp.getBoolean("showAllThemes", false)
+        for (rowL in (if (showAll) THEMES else THEMES.take(4)).chunked(2)) {
+            val r = LinearLayout(this)
+            for (t in rowL) r.addView(themeCard(t, THEMES.indexOf(t)), lp(0, dp(78), 1f).apply { setMargins(dp(4), dp(5), dp(4), dp(5)) })
+            if (rowL.size == 1) r.addView(View(this), lp(0, dp(78), 1f))
+            col.addView(r)
         }
-        hs.addView(sr)
+        col.addView(TextView(this).apply {
+            text = if (showAll) "Show fewer themes" else "Show all ${THEMES.size} themes"
+            setTextColor(A(th.text, 0.7f)); textSize = 13f; setPadding(dp(4), dp(8), dp(4), dp(8))
+            setOnClickListener { sp.edit().putBoolean("showAllThemes", !showAll).apply(); nav(3) }
+        })
+
+        col.addView(sectionLabel("BACKGROUND"))
+        val bgm = sp.getInt("bgm", 0)
+        val br = LinearLayout(this)
+        br.addView(chip("Theme") { sp.edit().putInt("bgm", 0).apply(); window.setBackgroundDrawable(themeBgDrawable()); nav(3) }.also { styleChip(it, bgm != 3) },
+            lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+        br.addView(chip("Photo") { sp.edit().putInt("bgm", 3).apply(); window.setBackgroundDrawable(themeBgDrawable()); nav(3) }.also { styleChip(it, bgm == 3) },
+            lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+        col.addView(br)
+        if (bgm == 3 || th.t.name == "Custom wallpaper") {
+            val pr = LinearLayout(this)
+            pr.addView(chip("Choose photo") { pickPhoto() }, lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+            pr.addView(chip("Remove") {
+                wallFile().delete(); sp.edit().putInt("bgm", 0).apply(); window.setBackgroundDrawable(themeBgDrawable()); nav(3)
+            }, lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+            col.addView(pr, lp(-1, -2).apply { topMargin = dp(10) })
+            col.addView(note("BLUR  (0 = clear)"))
+            col.addView(sliderEnd(30, sp.getFloat("blur", 0f).toInt()) { sp.edit().putFloat("blur", it.toFloat()).apply(); window.setBackgroundDrawable(themeBgDrawable()) })
+            col.addView(note("DIM  (0 = fully transparent look)"))
+            col.addView(sliderEnd(100, (sp.getFloat("dim", 0f) * 100).toInt()) { sp.edit().putFloat("dim", it / 100f).apply(); window.setBackgroundDrawable(themeBgDrawable()) })
+        }
+
+        col.addView(sectionLabel("ACCENT COLOUR"))
+        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val ar2 = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        ar2.addView(chip("Theme") { sp.edit().putInt("acc", 0).apply(); reopenSettings() }.also { styleChip(it, sp.getInt("acc", 0) == 0) },
+            lp(-2, dp(40)).apply { setMargins(0, 0, dp(10), 0) })
+        for (c in intArrayOf(cc(0xFFE8C480), cc(0xFFF3B27A), cc(0xFFFF9933), cc(0xFFFF6EC7), cc(0xFFFF5A5F), cc(0xFF2DD4BF), cc(0xFF38BDF8), cc(0xFFB06CFF), cc(0xFFFFFFFF), cc(0xFF34D399))) {
+            val dot = View(this).apply {
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(c); if (sp.getInt("acc", 0) == c) setStroke(dp(3), Color.WHITE) }
+                setOnClickListener { sp.edit().putInt("acc", c).apply(); reopenSettings() }
+            }
+            ar2.addView(dot, lp(dp(40), dp(40)).apply { setMargins(0, 0, dp(10), 0) })
+        }
+        hs.addView(ar2)
         col.addView(hs)
-        col.addView(note(th.name))
+
+        col.addView(sectionLabel("GLASS STRENGTH"))
+        val gr = LinearLayout(this)
+        val gl = sp.getFloat("glass", 1f)
+        for ((nm, v) in listOf("Low" to 0.6f, "Normal" to 1f, "High" to 1.6f)) {
+            gr.addView(chip(nm) { sp.edit().putFloat("glass", v).apply(); reopenSettings() }.also { styleChip(it, Math.abs(gl - v) < 0.05f) },
+                lp(0, -2, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+        }
+        col.addView(gr)
 
         fun toggle(title: String, sub: String, key: String, def: Boolean) {
             val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(12), dp(16), dp(12)) }
@@ -518,6 +774,17 @@ class MainActivity : Activity() {
         toggle("Resume playback", "Continue from where you stopped", "resume", true)
         toggle("Play next automatically", "Go to the next item in the list", "autonext", true)
         toggle("Auto picture-in-picture", "Shrink video when you leave the app", "autopip", true)
+        toggle("Keep playing in background", "Audio continues when you leave the app (may stop on some phones)", "bgplay", false)
+        val sr2 = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
+        sr2.addView(TextView(this).apply { text = "Seek step  (buttons, double-tap)"; textSize = 15f; setTextColor(th.text) }, lp(0, -2, 1f))
+        val stepTv = TextView(this).apply { text = "${step}s"; textSize = 13f; setTextColor(th.gold) }
+        sr2.addView(stepTv)
+        sr2.setOnClickListener {
+            val opts = intArrayOf(5, 10, 15, 30)
+            val n = opts[(opts.indexOf(step) + 1) % opts.size]
+            sp.edit().putInt("step", n).apply(); stepTv.text = "${n}s"; buildBars()
+        }
+        col.addView(sr2, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
 
         col.addView(sectionLabel("VIDEO DECODER (4K / 10-BIT / HEVC)"))
         val dr = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(14), dp(16), dp(14)) }
@@ -541,8 +808,8 @@ class MainActivity : Activity() {
         }
 
         col.addView(sectionLabel("OTHER BUTTONS"))
-        col.addView(note("Choose where each button appears: Top bar or More menu."))
-        val names = arrayOf("", "Top bar", "More menu")
+        col.addView(note("Tap to move a button: Top bar, Quick row (round buttons under the title) or More panel."))
+        val names = arrayOf("", "Top bar", "More panel", "Quick row")
         for (a in acts) {
             val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glass(20); setPadding(dp(16), dp(12), dp(16), dp(12)) }
             r.addView(ImageView(this).apply { setImageResource(a.icon); setColorFilter(th.text) }, lp(dp(22), dp(22)))
@@ -551,7 +818,7 @@ class MainActivity : Activity() {
             val pl = TextView(this).apply { text = if (inSlot) "Control bar" else names[placeOf(a)]; textSize = 12f; setTextColor(if (inSlot) th.muted else th.gold) }
             r.addView(pl)
             if (!inSlot) r.setOnClickListener {
-                val n = if (placeOf(a) == 1) 2 else 1
+                val n = when (placeOf(a)) { 1 -> 3; 3 -> 2; else -> 1 }
                 sp.edit().putInt("place_${a.id}", n).apply(); pl.text = names[n]; buildBars()
             }
             col.addView(r, lp(-1, -2).apply { setMargins(0, dp(8), 0, 0) })
@@ -639,7 +906,7 @@ class MainActivity : Activity() {
         val pct = if (m.dur > 0 && pos > 0) "  \u00B7  ${pos * 100 / m.dur}%" else ""
         val d = if (m.dur > 0) fmt(m.dur) else ""
         val star = if (isFav(m.uri)) "\u2605  " else ""
-        return "$star${m.sub}  $d$pct".trim()
+        return "$star${m.sub}$pct".trim()
     }
 
     private fun refreshView() {
@@ -712,13 +979,23 @@ class MainActivity : Activity() {
             val e = entries[position]
             val v = (convertView as? LinearLayout) ?: if (grid) buildTile() else buildRow()
             val iv = v.getChildAt(0) as ImageView
+            val m = e.media
+            val playing = m != null && m.uri == currentUri
             if (grid) {
-                (v.getChildAt(1) as TextView).text = e.title
+                val t = v.getChildAt(1) as TextView
+                t.text = e.title; t.setTextColor(if (playing) th.gold else th.text)
                 (v.getChildAt(2) as TextView).text = e.sub
+                v.background = if (playing) glassHi(20) else glass(20)
             } else {
                 val col = v.getChildAt(1) as LinearLayout
-                (col.getChildAt(0) as TextView).text = e.title
+                val t = col.getChildAt(0) as TextView
+                t.text = e.title; t.setTextColor(if (playing) th.gold else th.text)
                 (col.getChildAt(1) as TextView).text = e.sub
+                val d = v.getChildAt(2) as TextView
+                d.text = if (m != null && m.dur > 0) fmt(m.dur) else ""
+                d.visibility = if (playing) View.GONE else View.VISIBLE
+                (v.getChildAt(3) as ImageView).visibility = if (playing) View.VISIBLE else View.GONE
+                v.background = if (playing) glassHi(22) else glass(22)
             }
             iv.tag = e.thumb
             iv.setImageBitmap(null)
@@ -728,29 +1005,49 @@ class MainActivity : Activity() {
     }
 
     private fun roundBg() = GradientDrawable().apply {
-        cornerRadius = dp(12).toFloat()
-        setColor(0xFF140E0C.toInt()); setStroke(dp(1), A(th.gold, 0.2f))
+        cornerRadius = dp(14).toFloat()
+        setColor(0xFF161616.toInt()); setStroke(dp(1), A(th.gold, 0.25f))
     }
 
     private fun buildTile(): LinearLayout {
-        val tile = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(10)); background = glass(20) }
+        val tile = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(12)) }
         tile.addView(ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }, lp(-1, dp(96)))
-        tile.addView(TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = Typeface.SERIF; setPadding(dp(4), dp(8), dp(4), 0) })
-        tile.addView(TextView(this).apply { setTextColor(th.label); textSize = 11f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(4), dp(2), dp(4), 0) })
+        tile.addView(TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfBody(); setPadding(dp(4), dp(8), dp(4), 0) })
+        tile.addView(TextView(this).apply { setTextColor(th.muted); textSize = 12f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(4), dp(2), dp(4), 0) })
         return tile
     }
 
     private fun buildRow(): LinearLayout {
-        val row = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(8), dp(12), dp(8)); background = glass(20)
-        }
-        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }
-        row.addView(iv, lp(dp(104), dp(60)))
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
-        col.addView(TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
-        col.addView(TextView(this).apply { setTextColor(th.label); textSize = 11f; setPadding(0, dp(3), 0, 0); maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(12), dp(16), dp(12)) }
+        row.addView(ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }, lp(dp(104), dp(60)))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(8), 0) }
+        col.addView(TextView(this).apply { setTextColor(th.text); textSize = 15f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfBody() })
+        col.addView(TextView(this).apply { setTextColor(th.muted); textSize = 12f; setPadding(0, dp(3), 0, 0); maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         row.addView(col, lp(0, -2, 1f))
+        row.addView(TextView(this).apply { setTextColor(th.muted); textSize = 13f })
+        row.addView(ImageView(this).apply { setImageResource(R.drawable.ic_bars); setColorFilter(th.gold); visibility = View.GONE }, lp(dp(26), dp(26)))
         return row
+    }
+
+    private fun themeCard(t: Th, i: Int): View {
+        val sel = THEMES[sp.getInt("theme", 0).coerceIn(0, THEMES.size - 1)] === t
+        val f = FrameLayout(this)
+        val bgD = if (t.bg.size == 1) GradientDrawable().apply { setColor(t.bg[0]) } else GradientDrawable(GradientDrawable.Orientation.TL_BR, t.bg)
+        bgD.cornerRadius = dp(18).toFloat()
+        bgD.setStroke(if (sel) dp(2) else dp(1), if (sel) t.accent else A(t.rim, 0.32f))
+        f.background = bgD
+        f.addView(View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, t.tint).apply { cornerRadius = dp(13).toFloat(); setStroke(dp(1), A(t.rim, 0.55f)) }
+        }, FrameLayout.LayoutParams(-1, dp(26), Gravity.CENTER).apply { setMargins(dp(18), 0, dp(18), 0) })
+        f.addView(TextView(this).apply {
+            text = t.name; textSize = 11f; setTextColor(t.text); maxLines = 1; gravity = Gravity.BOTTOM or Gravity.START
+            setPadding(dp(8), dp(8), dp(8), dp(8)); if (sel) typeface = Typeface.DEFAULT_BOLD
+        }, FrameLayout.LayoutParams(-1, -1))
+        f.addView(View(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(t.accent) }
+        }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
+        f.setOnClickListener { safe { sp.edit().putInt("theme", i).apply(); reopenSettings() } }
+        return f
     }
 
     private fun loadThumb(uri: Uri, iv: ImageView) {
@@ -786,6 +1083,7 @@ class MainActivity : Activity() {
         playerLayer.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
         playerLayer.addView(tv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
         subs = SubtitleView(this)
+        applySubSize()
         playerLayer.addView(subs, FrameLayout.LayoutParams(-1, -1))
 
         // bottom: fully transparent compact control bar touching the bottom edge
@@ -845,36 +1143,55 @@ class MainActivity : Activity() {
         ctl.addView(btnRow, lp(-1, -2).apply { setMargins(0, -dp(6), 0, 0) })
         playerLayer.addView(ctl, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
-        // top: gradient scrim with round glass buttons, title and info line
+        // top: gradient scrim. Row 1 = back, title + info, glass cluster. Row 2 = quick round buttons.
         topBar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xB3000000.toInt(), 0x00000000))
-            setPadding(dp(12), dp(26), dp(12), dp(30))
+            setPadding(dp(12), dp(22), dp(12), dp(28))
         }
-        topBar.addView(ImageView(this).apply {
+        val r1 = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        r1.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_back); setColorFilter(th.text); background = lg(22); setPadding(dp(10), dp(10), dp(10), dp(10))
             setOnClickListener { safe { backToLibrary() } }
         }, lp(dp(44), dp(44)))
-        val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(4), 0) }
+        val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(8), 0) }
         titleView = TextView(this).apply {
-            setTextColor(th.text); textSize = 16f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD); readable(this)
+            setTextColor(th.text); textSize = 15f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfTitle(); readable(this)
         }
         subLine = TextView(this).apply { setTextColor(th.label); textSize = 11f; letterSpacing = 0.08f; maxLines = 1; readable(this) }
         tcol.addView(titleView); tcol.addView(subLine)
-        topBar.addView(tcol, lp(0, -2, 1f))
+        r1.addView(tcol, lp(0, -2, 1f))
+        val cluster = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = lg(22); setPadding(dp(6), 0, dp(6), 0) }
         topIcons = LinearLayout(this)
-        topBar.addView(topIcons)
-        moreBtn = ImageView(this).apply {
-            setImageResource(R.drawable.ic_more); setColorFilter(th.text); background = lg(22); setPadding(dp(10), dp(10), dp(10), dp(10))
-            setOnClickListener { safe { showMore() } }
+        cluster.addView(topIcons)
+        decChip = TextView(this).apply {
+            textSize = 12f; typeface = Typeface.DEFAULT_BOLD; setTextColor(th.gold); gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0); setOnClickListener { safe { showDecoder() } }
         }
-        topBar.addView(moreBtn, lp(dp(44), dp(44)).apply { setMargins(dp(8), 0, 0, 0) })
+        cluster.addView(decChip, lp(-2, dp(44)))
+        moreBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_more); setColorFilter(th.text); setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { safe { toggleMorePanel() } }
+        }
+        cluster.addView(moreBtn, lp(dp(42), dp(44)))
+        r1.addView(cluster, lp(-2, dp(44)))
+        topBar.addView(r1)
+        quickRow = LinearLayout(this)
+        topBar.addView(quickRow, lp(-1, -2).apply { topMargin = dp(10) })
         playerLayer.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        // More panel: opens at the TOP, right under the bar
+        morePanelHost = FrameLayout(this).apply { visibility = View.GONE; setOnClickListener { visibility = View.GONE } }
+        morePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; isClickable = true; setPadding(dp(12), dp(14), dp(12), dp(10))
+            background = LayerDrawable(arrayOf(GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(0xCC000000.toInt()) }, lg(26)))
+        }
+        morePanelHost.addView(morePanel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(10), 0, dp(10), 0) })
+        playerLayer.addView(morePanelHost, FrameLayout.LayoutParams(-1, -1))
         buildBars()
 
         osd = TextView(this).apply {
-            setTextColor(th.text); textSize = 18f; gravity = Gravity.CENTER; background = lg(24); typeface = Typeface.SERIF
+            setTextColor(th.text); textSize = 18f; gravity = Gravity.CENTER; background = lg(24); typeface = tfBody()
             setPadding(dp(22), dp(12), dp(22), dp(12)); visibility = View.GONE; readable(this)
         }
         playerLayer.addView(osd, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
@@ -909,8 +1226,8 @@ class MainActivity : Activity() {
                 if (locked || !sp.getBoolean("gestures", true)) return true
                 val w = playerLayer.width
                 when {
-                    e.x < w / 3f -> seekBy(-10000L)
-                    e.x > w * 2f / 3f -> seekBy(10000L)
+                    e.x < w / 3f -> seekBy(-step * 1000L)
+                    e.x > w * 2f / 3f -> seekBy(step * 1000L)
                     else -> player?.let { if (it.isPlaying) it.pause() else it.play() }
                 }
                 return true
@@ -977,15 +1294,19 @@ class MainActivity : Activity() {
         setOnClickListener { safe { onClick() }; scheduleHide() }
     }
 
+    private val step: Int get() = sp.getInt("step", 10)
+
     private fun seek10(fwd: Boolean): View {
         val f = FrameLayout(this)
         f.addView(ImageView(this).apply {
             setImageResource(if (fwd) R.drawable.ic_fwd10 else R.drawable.ic_back10); setColorFilter(th.text)
         }, FrameLayout.LayoutParams(-1, -1).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
-        f.addView(TextView(this).apply {
-            text = "10"; textSize = 8f; setTextColor(th.text); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; readable(this)
-        }, FrameLayout.LayoutParams(-1, -1).apply { topMargin = dp(4) })
-        f.setOnClickListener { safe { seekBy(if (fwd) 10000L else -10000L) }; scheduleHide() }
+        val t = TextView(this).apply {
+            text = "$step"; textSize = 8f; setTextColor(th.text); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; readable(this)
+        }
+        f.addView(t, FrameLayout.LayoutParams(-1, -1).apply { topMargin = dp(4) })
+        if (fwd) stepR = t else stepL = t
+        f.setOnClickListener { safe { seekBy(if (fwd) step * 1000L else -step * 1000L) }; scheduleHide() }
         return f
     }
 
@@ -993,6 +1314,7 @@ class MainActivity : Activity() {
         val show = on && !locked
         ctl.visibility = if (show) View.VISIBLE else View.GONE
         topBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) morePanelHost.visibility = View.GONE
         handler.removeCallbacks(hideUi)
         if (show) { buildBars(); scheduleHide() }
     }
@@ -1012,7 +1334,7 @@ class MainActivity : Activity() {
         if (abA >= 0 && abB > abA && p.currentPosition >= abB) p.seekTo(abA)
         if (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING) {
             bufTicks++
-            if (bufTicks == 16) toast("Taking long to start. Try More > Decoder > SW")
+            if (bufTicks == 16) offerVlc()
         } else bufTicks = 0
     }
 
@@ -1028,18 +1350,22 @@ class MainActivity : Activity() {
             }
             if (a.layoutInDisplayCutoutMode != mode) { a.layoutInDisplayCutoutMode = mode; window.attributes = a }
         }
+        val light = !on && isLight()
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(!on)
             val c = window.insetsController
             if (c != null) {
                 if (on) { c.hide(WindowInsets.Type.systemBars()); c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE }
                 else c.show(WindowInsets.Type.systemBars())
+                c.setSystemBarsAppearance(if (light) WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS else 0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
             }
         } else {
-            window.decorView.systemUiVisibility = if (on)
+            var f = if (on)
                 View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
                     View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             else 0
+            if (light && Build.VERSION.SDK_INT >= 23) f = f or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            window.decorView.systemUiVisibility = f
         }
     }
 
@@ -1056,39 +1382,83 @@ class MainActivity : Activity() {
             else -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
         }
         val rf = NextRenderersFactory(applicationContext).setEnableDecoderFallback(m != 0).setExtensionRendererMode(mode)
-        val p = ExoPlayer.Builder(this, rf).build()
-        val sid = am().generateAudioSessionId()
-        if (sid > 0) { p.audioSessionId = sid; setupEffects(sid) }
+        val lc = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15000, 30000, 1000, 2000)
+            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        val p = ExoPlayer.Builder(this, rf).setLoadControl(lc).build()
         if (useTexture) p.setVideoTextureView(tv) else p.setVideoSurfaceView(sv)
+        p.volume = if (muted) 0f else 1f
+        p.repeatMode = if (repeatMode == 1) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         p.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoW = (videoSize.width * videoSize.pixelWidthHeightRatio).toInt(); videoH = videoSize.height
                 fitVideo(); updateSubLine()
             }
-            override fun onAudioSessionIdChanged(audioSessionId: Int) { setupEffects(audioSessionId) }
+            override fun onAudioSessionIdChanged(audioSessionId: Int) { if (effectsOn) setupEffects(audioSessionId) }
             override fun onCues(cueGroup: CueGroup) { subs.setCues(cueGroup.cues) }
             override fun onTracksChanged(tracks: Tracks) {
                 val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
                 if (hasVideo && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
-                    toast("This device cannot decode this video. Try More > Decoder > SW")
+                    toast("This device cannot decode this video. Try More > Decoder > SW or VLC engine")
                 }
             }
-            override fun onPlayerError(error: PlaybackException) {
-                val box = column()
-                box.addView(note("THIS FILE COULD NOT BE PLAYED"))
-                box.addView(TextView(this@MainActivity).apply {
-                    text = "${error.errorCodeName}\n${error.cause?.message ?: error.message ?: ""}\n\nTip: More > Decoder > SW"
-                    setTextIsSelectable(true); setTextColor(th.text); textSize = 12f; setPadding(0, dp(8), 0, dp(8))
-                })
-                openSheet("Playback error", box)
-            }
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) {
-                    if (sp.getBoolean("autonext", true) && queueIdx + 1 in queue.indices) playRelative(1) else setUiVisible(true)
-                }
-            }
+            override fun onPlayerError(error: PlaybackException) { showPlayError(error) }
+            override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) onEnded() }
         })
         player = p
+    }
+
+    private fun showPlayError(error: PlaybackException) {
+        val box = column()
+        box.addView(note("THIS FILE COULD NOT BE PLAYED"))
+        box.addView(TextView(this).apply {
+            text = "${error.errorCodeName}\n${error.cause?.message ?: error.message ?: ""}"
+            setTextIsSelectable(true); setTextColor(th.text); textSize = 12f; setPadding(0, dp(8), 0, dp(10))
+        })
+        val row = LinearLayout(this)
+        row.addView(chip("Open with VLC engine") { closeSheet(false); openVlc() })
+        row.addView(chip("SW decoder") { closeSheet(false); switchDecoder(2) }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        box.addView(row)
+        openSheet("Playback error", box)
+    }
+
+    private fun offerVlc() {
+        if (sheet != null || currentUri == null) return
+        val box = column()
+        box.addView(note("VIDEO IS NOT STARTING"))
+        box.addView(TextView(this).apply {
+            text = "This file may need another decoder. Try the SW decoder, or open it with the VLC engine (plays almost every format, 4K and 10-bit)."
+            setTextColor(th.text); textSize = 13f; setPadding(0, dp(8), 0, dp(10))
+        })
+        val row = LinearLayout(this)
+        row.addView(chip("VLC engine") { closeSheet(false); openVlc() })
+        row.addView(chip("SW decoder") { closeSheet(false); switchDecoder(2) }, lp(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+        box.addView(row)
+        openSheet("Playback", box)
+    }
+
+    private fun openVlc() {
+        val u = currentUri ?: run { toast("Play a video first"); return }
+        val pos = player?.currentPosition ?: 0L
+        player?.pause()
+        startVlc(u, titleView.text.toString(), pos)
+    }
+
+    private fun startVlc(uri: Uri, t: String, pos: Long) {
+        startActivity(Intent(this, VlcActivity::class.java).setData(uri).putExtra("pos", pos).putExtra("title", t))
+    }
+
+    private fun onEnded() {
+        if (queue.isEmpty()) { setUiVisible(true); return }
+        val next = when {
+            shuffleOn && queue.size > 1 -> { var r = queueIdx; while (r == queueIdx) r = (0 until queue.size).random(); r }
+            queueIdx + 1 in queue.indices -> if (sp.getBoolean("autonext", true) || repeatMode == 2) queueIdx + 1 else -1
+            repeatMode == 2 -> 0
+            else -> -1
+        }
+        if (next >= 0) { queueIdx = next; play(queue[next].uri, queue[next].title) } else setUiVisible(true)
     }
 
     private fun play(uri: Uri, title: String?) {
@@ -1096,9 +1466,11 @@ class MainActivity : Activity() {
         savePos()
         currentUri = uri
         zoom = 1f; videoW = 0; videoH = 0; abA = -1L; abB = -1L
-        titleView.text = title ?: displayName(uri) ?: "Media"
+        val t = title ?: displayName(uri) ?: "Media"
+        titleView.text = t
         updateSubLine()
         val resume = if (sp.getBoolean("resume", true)) prefs.getLong(uri.toString(), 0L) else 0L
+        if (decMode() == 3) { startVlc(uri, t, resume); return }
         p.setMediaItem(MediaItem.fromUri(uri), resume)
         p.prepare()
         p.playWhenReady = true
@@ -1106,6 +1478,10 @@ class MainActivity : Activity() {
     }
 
     private fun playRelative(d: Int) {
+        if (shuffleOn && queue.size > 1 && d > 0) {
+            var r = queueIdx; while (r == queueIdx) r = (0 until queue.size).random()
+            queueIdx = r; play(queue[r].uri, queue[r].title); return
+        }
         val i = queueIdx + d
         if (i in queue.indices) { queueIdx = i; play(queue[i].uri, queue[i].title) } else toast("No more items")
     }
@@ -1152,13 +1528,14 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val u = data?.data
         if (resultCode != RESULT_OK || u == null) return
-        if (requestCode == 1) { queue = emptyList(); play(u, null) } else if (requestCode == 2) loadSubtitle(u)
+        if (requestCode == 1) { queue = emptyList(); play(u, null) } else if (requestCode == 2) loadSubtitle(u) else if (requestCode == 3) savePhoto(u)
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
             sheet != null -> closeSheet(true)
+            morePanelHost.visibility == View.VISIBLE -> morePanelHost.visibility = View.GONE
             playerLayer.visibility == View.VISIBLE -> backToLibrary()
             page != 0 -> nav(0)
             tab == 0 && folder != null -> { folder = null; refreshView() }
@@ -1239,31 +1616,97 @@ class MainActivity : Activity() {
         osd(arrayOf("Auto rotate", "Landscape", "Portrait")[rotMode])
     }
 
-    // ---------- Decoder (HW / HW+ / SW) ----------
-    private val decNames = arrayOf("HW", "HW+", "SW")
-    private fun decMode() = sp.getInt("dec2", 1).coerceIn(0, 2)
+    // ---------- Decoder (HW / HW+ / SW / VLC engine) ----------
+    private val decNames = arrayOf("HW", "HW+", "SW", "VLC")
+    private fun decMode() = sp.getInt("dec2", 1).coerceIn(0, 3)
 
     private fun updateSubLine() {
         subLine.text = (if (videoW > 0) "${videoW} x ${videoH}   \u00B7   " else "") + decNames[decMode()]
+        decChip.text = decNames[decMode()]
     }
 
     private fun showDecoder() {
-        listSheet("Video decoder", listOf("HW   -   hardware only", "HW+   -   hardware, software fallback", "SW   -   software (FFmpeg) first")) { switchDecoder(it) }
+        listSheet("Video decoder", listOf(
+            "HW   -   hardware only",
+            "HW+   -   hardware, software fallback",
+            "SW   -   software (FFmpeg) first",
+            "VLC   -   VLC engine (all formats, 4K, 10-bit)"
+        )) { switchDecoder(it) }
     }
 
     private fun switchDecoder(m: Int) {
         if (m == decMode()) return
         sp.edit().putInt("dec2", m).apply()
+        updateSubLine()
+        if (m == 3) { if (playerLayer.visibility == View.VISIBLE) openVlc() else toast("VLC engine will be used for new videos"); return }
         val uri = currentUri
         val pos = player?.currentPosition ?: 0L
         val inPlayer = playerLayer.visibility == View.VISIBLE
         player?.release(); player = null
         initPlayer()
-        updateSubLine()
         toast("Decoder: ${decNames[m]}")
         val p = player
         if (inPlayer && uri != null && p != null) {
             p.setMediaItem(MediaItem.fromUri(uri), pos); p.prepare(); p.playWhenReady = true
+        }
+    }
+
+    private fun cycleRepeat() {
+        repeatMode = (repeatMode + 1) % 3
+        player?.repeatMode = if (repeatMode == 1) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        osd(arrayOf("Repeat off", "Repeat one", "Repeat all")[repeatMode])
+    }
+
+    private fun toggleShuffle() { shuffleOn = !shuffleOn; osd(if (shuffleOn) "Shuffle on" else "Shuffle off") }
+
+    private fun toggleMute() { muted = !muted; player?.volume = if (muted) 0f else 1f; osd(if (muted) "Muted" else "Sound on") }
+
+    private fun toggleAudioOnly() {
+        val p = player ?: return
+        audioOnly = !audioOnly
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, audioOnly).build()
+        osd(if (audioOnly) "Audio only" else "Video on")
+    }
+
+    private fun applySubSize() { subs.setFractionalTextSize(0.03f + sp.getInt("subsize", 40) / 100f * 0.08f) }
+
+    private fun showSubSize() {
+        val box = column()
+        box.addView(note("SUBTITLE SIZE"))
+        box.addView(slider(100, sp.getInt("subsize", 40)) { sp.edit().putInt("subsize", it).apply(); applySubSize() })
+        openSheet("Subtitle size", box)
+    }
+
+    private fun takeShot() {
+        if (videoW == 0) { toast("Nothing to capture yet"); return }
+        if (useTexture) { tv.bitmap?.let { saveShot(it) }; return }
+        if (Build.VERSION.SDK_INT >= 26) {
+            val bmp = Bitmap.createBitmap(sv.width.coerceAtLeast(1), sv.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            PixelCopy.request(sv, bmp, PixelCopy.OnPixelCopyFinishedListener { res ->
+                if (res == PixelCopy.SUCCESS) saveShot(bmp) else toast("Screenshot failed")
+            }, handler)
+        } else toast("Screenshot needs Android 8 or newer")
+    }
+
+    private fun saveShot(b: Bitmap) {
+        pool.execute {
+            var ok = false
+            try {
+                val name = "One3_${System.currentTimeMillis()}.jpg"
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val cv = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/One3Infinite")
+                    }
+                    val u = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                    if (u != null) { contentResolver.openOutputStream(u)?.use { b.compress(Bitmap.CompressFormat.JPEG, 95, it) }; ok = true }
+                } else {
+                    val dir = File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "One3Infinite"); dir.mkdirs()
+                    FileOutputStream(File(dir, name)).use { b.compress(Bitmap.CompressFormat.JPEG, 95, it) }; ok = true
+                }
+            } catch (_: Exception) { }
+            runOnUiThread { toast(if (ok) "Screenshot saved (Pictures/One3Infinite)" else "Screenshot failed") }
         }
     }
 
@@ -1322,15 +1765,24 @@ class MainActivity : Activity() {
         return if (sb.isEmpty()) "no decoder found for $mime\n" else sb.toString()
     }
 
+    private fun stateName(s: Int) = when (s) { 1 -> "IDLE"; 2 -> "BUFFERING"; 3 -> "READY"; 4 -> "ENDED"; else -> "?" }
+
     private fun showInfo() {
         val p = player ?: return
         val v = p.videoFormat
         val a = p.audioFormat
-        val sb = StringBuilder("DECODER MODE: ${decNames[decMode()]}\n\nVIDEO\n")
+        val sb = StringBuilder("DECODER MODE: ${decNames[decMode()]}\nSTATE: ${stateName(p.playbackState)}   playWhenReady=${p.playWhenReady}   pos=${fmt(p.currentPosition)}\n")
+        p.playerError?.let { sb.append("ERROR: ${it.errorCodeName}  ${it.message}\n") }
+        sb.append("\nVIDEO\n")
         if (v != null) sb.append("${v.sampleMimeType}   ${v.width} x ${v.height}   ${v.frameRate} fps\ncodec: ${v.codecs}\ncolor: ${v.colorInfo?.toString() ?: "SDR / unknown"}\n")
         else sb.append("none (audio only or not decoded)\n")
         sb.append("\nAUDIO\n")
         if (a != null) sb.append("${a.sampleMimeType}   ${a.channelCount} ch   ${a.sampleRate} Hz\n") else sb.append("none\n")
+        sb.append("\nTRACKS (type 1 = audio, 2 = video, 3 = text)\n")
+        for (g in p.currentTracks.groups) {
+            val f = g.getTrackFormat(0)
+            sb.append("type ${g.type}  ${f.sampleMimeType}  supported=${g.isSupported}  selected=${g.isSelected}\n")
+        }
         val vm = v?.sampleMimeType ?: "video/hevc"
         sb.append("\nDEVICE DECODERS ($vm)\n${codecReport(vm)}")
         if (vm != "video/hevc") sb.append("\nDEVICE DECODERS (video/hevc)\n${codecReport("video/hevc")}")
@@ -1375,11 +1827,23 @@ class MainActivity : Activity() {
     }
 
     private fun showAudio() {
+        val p = player
+        if (!effectsOn && p != null && p.audioSessionId != 0) { effectsOn = true; setupEffects(p.audioSessionId) }
         val box = column()
         val e = eq
         if (e == null) {
-            box.addView(note("Audio effects are not available on this device."))
+            box.addView(note(if (p == null || p.audioSessionId == 0) "Start playing a video first, then open Audio lab." else "Audio effects are not available on this device."))
         } else {
+            val np = e.numberOfPresets.toInt()
+            if (np > 0) {
+                box.addView(note("PRESETS"))
+                val hs2 = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+                val pr = LinearLayout(this)
+                for (i in 0 until np) pr.addView(chip(e.getPresetName(i.toShort())) { e.usePreset(i.toShort()); closeSheet(false); showAudio() },
+                    lp(-2, -2).apply { setMargins(0, dp(6), dp(8), 0) })
+                hs2.addView(pr)
+                box.addView(hs2)
+            }
             box.addView(note("EQUALIZER"))
             val lo = e.bandLevelRange[0].toInt()
             val hi = e.bandLevelRange[1].toInt()
@@ -1464,7 +1928,7 @@ class MainActivity : Activity() {
             }
             setPadding(dp(20), dp(16), dp(20), dp(16))
         }
-        card.addView(TextView(this).apply { text = title; textSize = 20f; setTextColor(th.gold); typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD) })
+        card.addView(TextView(this).apply { text = title; textSize = 20f; setTextColor(th.gold); typeface = tfTitle() })
         card.addView(View(this).apply { setBackgroundColor(A(th.gold, 0.2f)) }, lp(-1, dp(1)).apply { setMargins(0, dp(10), 0, dp(4)) })
         val scroll = ScrollView(this).apply { addView(content, ViewGroup.LayoutParams(-1, -2)) }
         card.addView(scroll, if (tall) lp(-1, 0, 1f) else lp(-1, -2))
@@ -1516,29 +1980,40 @@ class MainActivity : Activity() {
         handler.removeCallbacks(hideOsd); handler.postDelayed(hideOsd, 800)
     }
 
-    /** Library glass: faint tinted fill + hairline accent rim on AMOLED black. */
-    private fun glass(r: Int, strong: Boolean = false): GradientDrawable {
-        val k = (if (strong) 1.35f else 1f) * th.k
-        return GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(A(th.tint, 0.085f * k), A(th.tint, 0.042f * k))
-        ).apply { cornerRadius = dp(r).toFloat(); setStroke(dp(1), A(th.gold, if (th.k > 1f) 0.45f else 0.30f)) }
-    }
+    private fun tfTitle(): Typeface = if (th.t.luxe) Typeface.create(Typeface.SERIF, Typeface.BOLD) else Typeface.DEFAULT_BOLD
+    private fun tfBody(): Typeface = if (th.t.luxe) Typeface.SERIF else Typeface.DEFAULT
+
+    /** Sahil Studio glass: gradient tint fill + gradient rim for the active theme. */
+    private fun glass(r: Int, strong: Boolean = false): Drawable =
+        ThGlass(dp(r).toFloat(), th.fill(strong), th.rimColors(strong), (if (th.t.studio) 1.5f else 1f) * resources.displayMetrics.density)
+
+    /** Highlighted (now playing) glass with an accent border. */
+    private fun glassHi(r: Int): Drawable =
+        ThGlass(dp(r).toFloat(), th.fill(true), intArrayOf(th.gold, th.gold), 2f * resources.displayMetrics.density)
 
     private fun styleChip(t: TextView, selected: Boolean) {
         if (selected) {
-            t.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(th.g1, th.g2, th.g3)).apply { cornerRadius = dp(20).toFloat() }
-            t.setTextColor(th.onGold)
+            t.background = GradientDrawable().apply { cornerRadius = dp(50).toFloat(); setColor(th.gold) }
+            t.setTextColor(th.onGold); t.typeface = Typeface.DEFAULT_BOLD
         } else {
             t.background = glass(20)
-            t.setTextColor(th.text)
+            t.setTextColor(A(th.text, 0.8f)); t.typeface = Typeface.DEFAULT
         }
     }
 
     private fun chip(t: String, onClick: () -> Unit) = TextView(this).apply {
-        text = t; textSize = 12f; gravity = Gravity.CENTER; maxLines = 1
-        setPadding(dp(14), dp(9), dp(14), dp(9)); setOnClickListener { safe { onClick() } }
+        text = t; textSize = 13f; gravity = Gravity.CENTER; maxLines = 1
+        setPadding(dp(16), dp(9), dp(16), dp(9)); setOnClickListener { safe { onClick() } }
         styleChip(this, false)
+    }
+
+    private fun sliderEnd(maxV: Int, cur: Int, onEnd: (Int) -> Unit) = SeekBar(this).apply {
+        max = maxV; progress = cur; tintBar(this)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { }
+            override fun onStartTrackingTouch(s: SeekBar?) { }
+            override fun onStopTrackingTouch(s: SeekBar?) { onEnd(s?.progress ?: 0) }
+        })
     }
 
     private fun note(t: String) = TextView(this).apply {
@@ -1561,7 +2036,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         savePos()
-        if (!isInPictureInPictureMode) player?.pause()
+        if (!isInPictureInPictureMode && !sp.getBoolean("bgplay", false)) player?.pause()
     }
 
     override fun onDestroy() {

@@ -19,3 +19,6 @@ Dolby Atmos / DTS output depends on device and HDMI/headphone support.
 
 ## Crash report
 If the app ever crashes, the next launch shows the error text so it can be reported and fixed.
+
+## VLC engine
+The optional "VLC engine" playback mode uses LibVLC (LGPL-2.1, org.videolan.android:libvlc-all). Keep its license notice when you distribute the app. The APK is built for arm64-v8a only.
