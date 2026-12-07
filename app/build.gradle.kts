@@ -13,7 +13,7 @@ val vPatch = ver.getProperty("patch").toInt()
 
 android {
     namespace = "com.one3infinite.player"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.one3infinite.player"
         minSdk = 24
