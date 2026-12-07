@@ -1475,7 +1475,7 @@ class MainActivity : Activity() {
             else -> hybridFactory()
         }
         val lc = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15000, 30000, 1000, 2000)
+            .setBufferDurationsMs(15000, 30000, 500, 1500)
             .setTargetBufferBytes(128 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
@@ -2462,7 +2462,7 @@ class MainActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         releaseEffects()
         player?.release(); player = null
-        vlc.stop()
+        vlc.release()
         pool.shutdown()
         super.onDestroy()
     }

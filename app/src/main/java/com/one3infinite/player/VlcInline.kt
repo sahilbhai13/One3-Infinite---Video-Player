@@ -33,8 +33,8 @@ class VlcInline(private val act: Activity) {
         val v = SurfaceView(act)
         sv = v
         container.addView(v, 1, FrameLayout.LayoutParams(-1, -1))
-        val l = LibVLC(act.applicationContext, arrayListOf("--file-caching=3000"))
-        lib = l
+        // one LibVLC instance is kept for the whole session: creating it for every video is what made starts slow
+        val l = lib ?: LibVLC(act.applicationContext, arrayListOf("--file-caching=300")).also { lib = it }
         val p = MediaPlayer(l)
         mp = p
         val vout = p.getVLCVout()
@@ -94,13 +94,19 @@ class VlcInline(private val act: Activity) {
         } catch (_: Throwable) { }
     }
 
-    fun stop() {
+    fun stop() = teardown(false)
+
+    /** Call once when the screen is closed: also frees the shared LibVLC instance. */
+    fun release() = teardown(true)
+
+    private fun teardown(releaseLib: Boolean) {
         val p = mp
-        val l = lib
+        val l = if (releaseLib) lib else null
         val f = pfd
         val v = sv
         val c = box
-        mp = null; lib = null; pfd = null; sv = null; box = null
+        mp = null; pfd = null; sv = null; box = null
+        if (releaseLib) lib = null
         if (p != null) {
             try { p.setEventListener(null) } catch (_: Throwable) { }
             try { p.getVLCVout().detachViews() } catch (_: Throwable) { }
