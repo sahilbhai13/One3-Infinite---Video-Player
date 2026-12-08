@@ -24,6 +24,61 @@ class VlcInline(private val act: Activity) {
 
     val active: Boolean get() = mp != null
 
+    private val libLock = Any()
+    var volume = 100
+    private var eqPre = 0f
+    private var eqAmps: FloatArray? = null
+
+    private fun ensureLib(): LibVLC = synchronized(libLock) {
+        val cur = lib
+        if (cur != null) cur
+        else {
+            val made = try {
+                LibVLC(act.applicationContext, arrayListOf("--file-caching=300", "--no-stats", "--no-osd"))
+            } catch (_: Throwable) {
+                LibVLC(act.applicationContext, arrayListOf("--file-caching=300"))
+            }
+            lib = made
+            made
+        }
+    }
+
+    /** Creates the LibVLC instance in the background so the first VLC video starts quickly. */
+    fun warmUp() {
+        if (lib != null) return
+        Thread { try { ensureLib() } catch (_: Throwable) { } }.start()
+    }
+
+    fun bandCount(): Int = try { MediaPlayer.Equalizer.getBandCount() } catch (_: Throwable) { 0 }
+    fun bandFreq(i: Int): Float = try { MediaPlayer.Equalizer.getBandFrequency(i) } catch (_: Throwable) { 0f }
+    fun presetCount(): Int = try { MediaPlayer.Equalizer.getPresetCount() } catch (_: Throwable) { 0 }
+    fun presetName(i: Int): String = try { MediaPlayer.Equalizer.getPresetName(i) ?: "Preset $i" } catch (_: Throwable) { "Preset $i" }
+    fun presetAmps(i: Int): Pair<Float, FloatArray>? = try {
+        val e = MediaPlayer.Equalizer.createFromPreset(i)
+        Pair(e.getPreAmp(), FloatArray(bandCount()) { e.getAmp(it) })
+    } catch (_: Throwable) { null }
+
+    fun setEq(pre: Float, amps: FloatArray?) { eqPre = pre; eqAmps = amps; pushEq() }
+
+    private fun pushEq() {
+        val p = mp ?: return
+        try {
+            val a = eqAmps
+            if (a == null) p.setEqualizer(null)
+            else {
+                val e = MediaPlayer.Equalizer.create()
+                e.setPreAmp(eqPre)
+                for (i in a.indices) e.setAmp(i, a[i])
+                p.setEqualizer(e)
+            }
+        } catch (_: Throwable) { }
+    }
+
+    fun setVolumePct(v: Int) {
+        volume = v.coerceIn(0, 200)
+        try { mp?.setVolume(volume) } catch (_: Throwable) { }
+    }
+
     fun start(container: FrameLayout, uri: Uri, startAt: Long) {
         stop()
         box = container
@@ -34,7 +89,7 @@ class VlcInline(private val act: Activity) {
         sv = v
         container.addView(v, 1, FrameLayout.LayoutParams(-1, -1))
         // one LibVLC instance is kept for the whole session: creating it for every video is what made starts slow
-        val l = lib ?: LibVLC(act.applicationContext, arrayListOf("--file-caching=300")).also { lib = it }
+        val l = ensureLib()
         val p = MediaPlayer(l)
         mp = p
         val vout = p.getVLCVout()
@@ -53,12 +108,19 @@ class VlcInline(private val act: Activity) {
         m.release()
         p.setEventListener(MediaPlayer.EventListener { ev -> onEvent(p, ev) })
         p.play()
+        pushEq()
+        try { p.setVolume(volume) } catch (_: Throwable) { }
     }
 
     private fun onEvent(p: MediaPlayer, ev: MediaPlayer.Event) {
         if (mp !== p) return
         when (ev.type) {
-            MediaPlayer.Event.Playing -> if (!started) { started = true; if (startMs > 5000) p.setTime(startMs) }
+            MediaPlayer.Event.Playing -> if (!started) {
+                started = true
+                pushEq()
+                try { p.setVolume(volume) } catch (_: Throwable) { }
+                if (startMs > 5000) p.setTime(startMs)
+            }
             MediaPlayer.Event.LengthChanged -> len = ev.lengthChanged
             MediaPlayer.Event.EndReached -> onEnded?.invoke()
             MediaPlayer.Event.EncounteredError -> onProblem?.invoke("VLC engine could not play this file")
@@ -101,12 +163,11 @@ class VlcInline(private val act: Activity) {
 
     private fun teardown(releaseLib: Boolean) {
         val p = mp
-        val l = if (releaseLib) lib else null
+        val l = if (releaseLib) synchronized(libLock) { val x = lib; lib = null; x } else null
         val f = pfd
         val v = sv
         val c = box
         mp = null; pfd = null; sv = null; box = null
-        if (releaseLib) lib = null
         if (p != null) {
             try { p.setEventListener(null) } catch (_: Throwable) { }
             try { p.getVLCVout().detachViews() } catch (_: Throwable) { }
