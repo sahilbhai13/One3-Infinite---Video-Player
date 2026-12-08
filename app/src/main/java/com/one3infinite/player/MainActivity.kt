@@ -85,7 +85,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
 
-data class Media(val uri: Uri, val title: String, val dur: Long, val sub: String)
+data class Media(val uri: Uri, val title: String, val dur: Long, val sub: String, val size: Long = 0L, val w: Int = 0, val h: Int = 0)
 data class Folder(val key: String, val name: String, val count: Int, val thumb: Uri)
 data class Entry(val title: String, val sub: String, val thumb: Uri, val folder: Folder?, val media: Media?)
 
@@ -292,6 +292,7 @@ class MainActivity : Activity() {
     private lateinit var quickRow: LinearLayout
     private lateinit var morePanelHost: FrameLayout
     private lateinit var morePanel: LinearLayout
+    private lateinit var moreScroll: ScrollView
     private lateinit var stepL: TextView
     private lateinit var stepR: TextView
     private var effectsOn = false
@@ -323,8 +324,8 @@ class MainActivity : Activity() {
     private var folder: String? = null
     private var query = ""
     private var sortMode = 0
-    private var gridFolders = true
-    private var gridVideos = false
+    private var vmFolders = 0   // 0 = compact list, 1 = large cards, 2 = grid
+    private var vmVideos = 0
     private var currentUri: Uri? = null
 
     private var eq: Equalizer? = null
@@ -369,8 +370,8 @@ class MainActivity : Activity() {
         sp = getSharedPreferences("settings", Context.MODE_PRIVATE)
         installCrashHandler()
         th = Cur(THEMES[sp.getInt("theme", 0).coerceIn(0, THEMES.size - 1)], sp.getInt("acc", 0), sp.getFloat("glass", 1f))
-        gridFolders = sp.getBoolean("gridFolders", true)
-        gridVideos = sp.getBoolean("gridVideos", false)
+        vmFolders = sp.getInt("vmFolders", 0).coerceIn(0, 2)
+        vmVideos = sp.getInt("vmVideos", 0).coerceIn(0, 2)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -521,16 +522,25 @@ class MainActivity : Activity() {
         setOnClickListener { safe { a.go() }; scheduleHide() }
     }
 
+    private fun quickLabel(a: Act): String = when (a.id) {
+        "speed" -> speedLabel()
+        "shot" -> "Shot"
+        "aonly" -> "Audio only"
+        "rotate" -> "Rotate"
+        "aspect" -> "Fit"
+        else -> a.label
+    }
+
     private fun quickBtn(a: Act): View {
         val click = View.OnClickListener { safe { a.go() }; scheduleHide() }
-        if (a.id == "speed") return TextView(this).apply {
-            text = speedLabel(); textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
-            setTextColor(if (a.on()) th.gold else th.text); background = lg(22); readable(this); setOnClickListener(click)
-        }
-        return ImageView(this).apply {
-            setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text)
-            background = lg(22); setPadding(dp(11), dp(11), dp(11), dp(11)); setOnClickListener(click)
-        }
+        val tint = if (a.on()) th.gold else th.text
+        val pill = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = lg(19); setPadding(dp(11), 0, dp(13), 0); setOnClickListener(click) }
+        pill.addView(ImageView(this).apply { setImageResource(a.icon); setColorFilter(tint) }, lp(dp(18), dp(18)))
+        pill.addView(TextView(this).apply {
+            text = quickLabel(a); textSize = 11.5f; setTextColor(tint); typeface = Typeface.DEFAULT_BOLD; maxLines = 1
+            setPadding(dp(6), 0, 0, 0); readable(this)
+        })
+        return pill
     }
 
     private fun slotBtn(side: String, v: ImageView) {
@@ -542,38 +552,96 @@ class MainActivity : Activity() {
     private fun buildBars() {
         topIcons.removeAllViews(); quickRow.removeAllViews()
         for (a in acts) if (placeOf(a) == 1) topIcons.addView(plainIcon(a), lp(dp(42), dp(44)))
-        for (a in acts) if (placeOf(a) == 3) quickRow.addView(quickBtn(a), lp(dp(44), dp(44)).apply { setMargins(0, 0, dp(10), 0) })
+        for (a in acts) if (placeOf(a) == 3) quickRow.addView(quickBtn(a), lp(-2, dp(38)).apply { setMargins(0, 0, dp(8), 0) })
         if (acts.any { placeOf(it) == 2 }) quickRow.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_expand); setColorFilter(th.text); background = lg(22); setPadding(dp(11), dp(11), dp(11), dp(11))
+            setImageResource(R.drawable.ic_expand); setColorFilter(th.text); background = lg(19); setPadding(dp(9), dp(9), dp(9), dp(9))
             setOnClickListener { safe { toggleMorePanel() } }
-        }, lp(dp(44), dp(44)))
+        }, lp(dp(40), dp(38)))
         decChip.text = decNames[decMode()]
         slotBtn("L", slotL); slotBtn("R", slotR)
         stepL.text = "$step"; stepR.text = "$step"
     }
 
-    private fun toggleMorePanel() {
-        if (morePanelHost.visibility == View.VISIBLE) { morePanelHost.visibility = View.GONE; return }
-        morePanel.removeAllViews()
-        morePanel.addView(note("MORE"))
-        for (rowL in acts.filter { placeOf(it) == 2 }.chunked(4)) {
+    private fun morePanelClose() { morePanelHost.visibility = View.GONE }
+
+    private fun secLabel(t: String): TextView = TextView(this).apply {
+        text = t; textSize = 10f; letterSpacing = 0.16f; setTextColor(th.label); setPadding(dp(4), dp(14), 0, dp(6))
+    }
+
+    private fun tileBg(on: Boolean) = GradientDrawable().apply {
+        cornerRadius = dp(18).toFloat()
+        setColor(if (on) th.gold else A(th.text, 0.09f))
+        setStroke(dp(1), if (on) th.gold else A(th.text, 0.16f))
+    }
+
+    private fun addTiles(list: List<Act>) {
+        for (rowL in list.chunked(4)) {
             val r = LinearLayout(this)
             for (a in rowL) {
-                val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(2), dp(8), dp(2), dp(4)) }
+                val on = a.on()
+                val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(2), dp(6), dp(2), dp(4)) }
                 cell.addView(ImageView(this).apply {
-                    setImageResource(a.icon); setColorFilter(if (a.on()) th.gold else th.text); background = lg(23); setPadding(dp(11), dp(11), dp(11), dp(11))
-                }, lp(dp(46), dp(46)))
+                    setImageResource(a.icon); setColorFilter(if (on) th.onGold else th.text); background = tileBg(on)
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
+                }, lp(dp(52), dp(52)))
                 cell.addView(TextView(this).apply {
-                    text = a.label; textSize = 10f; setTextColor(th.text); gravity = Gravity.CENTER; maxLines = 2
-                    setPadding(0, dp(4), 0, 0); readable(this)
+                    text = a.label; textSize = 10.5f; setTextColor(th.text); gravity = Gravity.CENTER; maxLines = 2
+                    setPadding(0, dp(5), 0, 0); readable(this)
                 })
-                cell.setOnClickListener { morePanelHost.visibility = View.GONE; safe { a.go() } }
+                cell.setOnClickListener { morePanelClose(); safe { a.go() } }
                 r.addView(cell, lp(0, -2, 1f))
             }
             repeat(4 - rowL.size) { r.addView(View(this), lp(0, 1, 1f)) }
             morePanel.addView(r)
         }
-        (morePanel.layoutParams as FrameLayout.LayoutParams).topMargin = topBar.height + dp(2)
+    }
+
+    private fun decoderSegment(): LinearLayout {
+        val seg = LinearLayout(this).apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(A(Color.BLACK, 0.35f)); setStroke(dp(1), A(th.text, 0.14f)) }
+        }
+        decNames.forEachIndexed { i, n ->
+            val sel = i == decMode()
+            seg.addView(TextView(this).apply {
+                text = n; textSize = 12.5f; gravity = Gravity.CENTER
+                typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (sel) th.onGold else th.text)
+                if (sel) background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(th.gold) }
+                setPadding(0, dp(10), 0, dp(10))
+                setOnClickListener { morePanelClose(); safe { switchDecoder(i) } }
+            }, lp(0, -2, 1f))
+        }
+        return seg
+    }
+
+    private fun toggleMorePanel() {
+        if (morePanelHost.visibility == View.VISIBLE) { morePanelClose(); return }
+        morePanel.removeAllViews()
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        head.addView(TextView(this).apply { text = "More"; textSize = 17f; setTextColor(th.text); typeface = tfTitle(); readable(this) }, lp(0, -2, 1f))
+        head.addView(TextView(this).apply { text = "tap outside to close"; textSize = 10.5f; setTextColor(th.label) })
+        morePanel.addView(head)
+        val groups = listOf(
+            "PLAYBACK" to listOf("ab", "repeat", "shuffle", "sleep", "speed"),
+            "PICTURE & SOUND" to listOf("audio", "subs", "aspect", "pic", "eq", "mute", "subsize"),
+            "TOOLS" to listOf("lock", "pip", "shot", "aonly", "rotate", "info", "diag")
+        )
+        val shown = HashSet<String>()
+        for ((title, ids) in groups) {
+            val list = acts.filter { it.id in ids && placeOf(it) == 2 }
+            if (list.isNotEmpty()) {
+                morePanel.addView(secLabel(title))
+                addTiles(list)
+                list.forEach { shown.add(it.id) }
+            }
+        }
+        val rest = acts.filter { placeOf(it) == 2 && it.id !in shown && it.id != "dec" && it.id != "vlc" }
+        if (rest.isNotEmpty()) { morePanel.addView(secLabel("OTHER")); addTiles(rest) }
+        morePanel.addView(secLabel("DECODER ENGINE"))
+        morePanel.addView(decoderSegment())
+        (moreScroll.layoutParams as FrameLayout.LayoutParams).topMargin = topBar.height + dp(2)
+        moreScroll.scrollTo(0, 0)
         morePanelHost.visibility = View.VISIBLE
         handler.removeCallbacks(hideUi)
     }
@@ -658,22 +726,28 @@ class MainActivity : Activity() {
         }
         libraryPage.addView(emptyView)
 
-        pinchFrame = PinchFrame(this) { grid ->
-            if (tab == 0 && folder == null) { gridFolders = grid; sp.edit().putBoolean("gridFolders", grid).apply() }
-            else { gridVideos = grid; sp.edit().putBoolean("gridVideos", grid).apply() }
-            refreshView(); toast(if (grid) "Grid view" else "List view")
+        pinchFrame = PinchFrame(this) { spread ->
+            val inFolders = tab == 0 && folder == null
+            val cur = if (inFolders) vmFolders else vmVideos
+            val nxt = (cur + (if (spread) 1 else -1)).coerceIn(0, 2)
+            if (nxt != cur) {
+                if (inFolders) { vmFolders = nxt; sp.edit().putInt("vmFolders", nxt).apply() }
+                else { vmVideos = nxt; sp.edit().putInt("vmVideos", nxt).apply() }
+                refreshView()
+            }
+            toast(arrayOf("Compact list", "Large cards", "Grid")[nxt])
         }
         gridView = GridView(this).apply {
             numColumns = 2; horizontalSpacing = dp(10); verticalSpacing = dp(10)
             setPadding(dp(14), 0, dp(14), dp(12)); clipToPadding = false
-            selector = ColorDrawable(0); cacheColorHint = 0; adapter = EntryAdapter(true); visibility = View.GONE
+            selector = ColorDrawable(0); cacheColorHint = 0; adapter = EntryAdapter(2); visibility = View.GONE
             setOnItemClickListener { _, _, pos, _ -> onEntry(pos) }
             setOnItemLongClickListener { _, _, pos, _ -> onEntryLong(pos); true }
         }
         listView = ListView(this).apply {
             divider = ColorDrawable(0); dividerHeight = dp(10)
             setPadding(dp(14), 0, dp(14), dp(12)); clipToPadding = false
-            selector = ColorDrawable(0); cacheColorHint = 0; adapter = EntryAdapter(false)
+            selector = ColorDrawable(0); cacheColorHint = 0; adapter = listAdapter
             setOnItemClickListener { _, _, pos, _ -> onEntry(pos) }
             setOnItemLongClickListener { _, _, pos, _ -> onEntryLong(pos); true }
         }
@@ -920,10 +994,10 @@ class MainActivity : Activity() {
             val list = ArrayList<Media>()
             try {
                 val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                val proj = arrayOf("_id", "_display_name", "duration", "bucket_display_name")
+                val proj = arrayOf("_id", "_display_name", "duration", "bucket_display_name", "_size", "width", "height")
                 contentResolver.query(base, proj, null, null, "date_added DESC")?.use { c ->
                     while (c.moveToNext()) {
-                        list.add(Media(ContentUris.withAppendedId(base, c.getLong(0)), c.getString(1) ?: "Media", c.getLong(2), c.getString(3) ?: ""))
+                        list.add(Media(ContentUris.withAppendedId(base, c.getLong(0)), c.getString(1) ?: "Media", c.getLong(2), c.getString(3) ?: "", c.getLong(4), c.getInt(5), c.getInt(6)))
                     }
                 }
             } catch (_: Exception) { }
@@ -933,10 +1007,13 @@ class MainActivity : Activity() {
 
     private fun subtitleOf(m: Media): String {
         val pos = prefs.getLong(m.uri.toString(), 0L)
-        val pct = if (m.dur > 0 && pos > 0) "  \u00B7  ${pos * 100 / m.dur}%" else ""
-        val d = if (m.dur > 0) fmt(m.dur) else ""
-        val star = if (isFav(m.uri)) "\u2605  " else ""
-        return "$star${m.sub}$pct".trim()
+        val pct = if (m.dur > 0 && pos > 0) " \u00B7 ${pos * 100 / m.dur}%" else ""
+        val star = if (isFav(m.uri)) "\u2605 " else ""
+        val parts = ArrayList<String>()
+        resLabel(m)?.let { parts.add(it) }
+        if (m.size > 0L) parts.add(fmtSize(m.size))
+        if (tab != 0 && m.sub.isNotEmpty()) parts.add(m.sub)
+        return "$star${parts.joinToString(" \u00B7 ")}$pct".trim()
     }
 
     private fun refreshView() {
@@ -950,11 +1027,15 @@ class MainActivity : Activity() {
         val q = query.lowercase()
         val foldersMode = tab == 0 && f == null
         if (foldersMode) {
-            folders = allItems.groupBy { it.sub }
+            val groups = allItems.groupBy { it.sub }
+            folders = groups
                 .map { (k, v) -> Folder(k, if (k.isEmpty()) "Unknown" else k, v.size, v.first().uri) }
                 .filter { q.isEmpty() || it.name.lowercase().contains(q) }
                 .sortedBy { it.name.lowercase() }
-            entries = folders.map { Entry(it.name, "${it.count} videos", it.thumb, it, null) }
+            entries = folders.map { fo ->
+                val sz = groups[fo.key]?.sumOf { it.size } ?: 0L
+                Entry(fo.name, "${fo.count} videos" + (if (sz > 0L) " \u00B7 ${fmtSize(sz)}" else ""), fo.thumb, fo, null)
+            }
         } else {
             var l = if (tab == 0) allItems.filter { it.sub == f } else allItems
             if (q.isNotEmpty()) l = l.filter { it.title.lowercase().contains(q) }
@@ -965,11 +1046,14 @@ class MainActivity : Activity() {
             }
             entries = items.map { Entry(it.title, subtitleOf(it), it.uri, null, it) }
         }
-        val grid = if (foldersMode) gridFolders else gridVideos
-        gridView.visibility = if (grid) View.VISIBLE else View.GONE
-        listView.visibility = if (grid) View.GONE else View.VISIBLE
+        val mode = if (foldersMode) vmFolders else vmVideos
+        curListMode = mode
+        gridView.visibility = if (mode == 2) View.VISIBLE else View.GONE
+        listView.visibility = if (mode == 2) View.GONE else View.VISIBLE
+        listView.dividerHeight = if (mode == 1) dp(10) else dp(6)
+        if (lastListMode != mode) { lastListMode = mode; listView.adapter = listAdapter }
         (gridView.adapter as BaseAdapter).notifyDataSetChanged()
-        (listView.adapter as BaseAdapter).notifyDataSetChanged()
+        listAdapter.notifyDataSetChanged()
         backBtn.visibility = if (tab == 0 && f != null) View.VISIBLE else View.GONE
         if (f != null) backBtn.text = "\u2039  ${if (f.isEmpty()) "Unknown" else f}"
         emptyView.text = if (tab == 2) "No favorites yet.\nLong-press a video to add it." else "No videos found.\nAllow storage access, or use Stream > Open file."
@@ -1001,61 +1085,163 @@ class MainActivity : Activity() {
 
     private fun isFav(uri: Uri) = favList().any { it.uri == uri }
 
-    private inner class EntryAdapter(private val grid: Boolean) : BaseAdapter() {
+    private var curListMode = 0
+    private var lastListMode = -1
+    private val listAdapter = EntryAdapter(-1)
+
+    private class VH(
+        val iv: ImageView, val title: TextView, val sub: TextView,
+        val dur: TextView?, val bars: ImageView?, val chips: LinearLayout?, val prog: ProgressBar?
+    )
+
+    private inner class EntryAdapter(private val fixedKind: Int) : BaseAdapter() {
+        private fun kind() = if (fixedKind >= 0) fixedKind else curListMode
         override fun getCount() = entries.size
         override fun getItem(position: Int) = entries[position]
         override fun getItemId(position: Int) = position.toLong()
+        override fun getViewTypeCount() = 3
+        override fun getItemViewType(position: Int) = kind()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val e = entries[position]
-            val v = (convertView as? LinearLayout) ?: if (grid) buildTile() else buildRow()
-            val iv = v.getChildAt(0) as ImageView
+            val k = kind()
+            val v = convertView ?: when (k) { 0 -> buildCompact(); 1 -> buildCard(); else -> buildTile() }
+            val h = v.tag as VH
             val m = e.media
             val playing = m != null && m.uri == currentUri
-            if (grid) {
-                val t = v.getChildAt(1) as TextView
-                t.text = e.title; t.setTextColor(if (playing) th.gold else th.text)
-                (v.getChildAt(2) as TextView).text = e.sub
+            h.title.text = e.title
+            h.title.setTextColor(if (playing) th.gold else th.text)
+            h.sub.text = e.sub
+            if (k == 2) {
                 v.background = if (playing) glassHi(20) else glass(20)
             } else {
-                val col = v.getChildAt(1) as LinearLayout
-                val t = col.getChildAt(0) as TextView
-                t.text = e.title; t.setTextColor(if (playing) th.gold else th.text)
-                (col.getChildAt(1) as TextView).text = e.sub
-                val d = v.getChildAt(2) as TextView
-                d.text = if (m != null && m.dur > 0) fmt(m.dur) else ""
-                d.visibility = if (playing) View.GONE else View.VISIBLE
-                (v.getChildAt(3) as ImageView).visibility = if (playing) View.VISIBLE else View.GONE
-                v.background = if (playing) glassHi(22) else glass(22)
+                val d = if (m != null && m.dur > 0) fmt(m.dur) else ""
+                h.dur?.text = d
+                h.dur?.visibility = if (d.isEmpty()) View.GONE else View.VISIBLE
+                h.bars?.visibility = if (playing) View.VISIBLE else View.GONE
+                val r = if (k == 1) 24 else 18
+                v.background = if (playing) glassHi(r) else glass(r)
             }
-            iv.tag = e.thumb
-            iv.setImageBitmap(null)
-            loadThumb(e.thumb, iv)
+            if (k == 1) fillCard(h, e)
+            h.iv.tag = e.thumb
+            h.iv.setImageBitmap(null)
+            loadThumb(e.thumb, h.iv)
             return v
         }
     }
 
-    private fun roundBg() = GradientDrawable().apply {
-        cornerRadius = dp(14).toFloat()
+    private fun resLabel(m: Media): String? {
+        if (m.h <= 0 || m.w <= 0) return null
+        val big = maxOf(m.w, m.h)
+        val small = minOf(m.w, m.h)
+        return when {
+            big >= 3800 -> "4K"
+            big >= 2500 -> "1440p"
+            small >= 1000 -> "1080p"
+            small >= 700 -> "720p"
+            small >= 450 -> "480p"
+            else -> "${small}p"
+        }
+    }
+
+    private fun fmtSize(b: Long): String = if (b >= 1073741824L) "%.1f GB".format(b / 1073741824.0) else "${b / 1048576L} MB"
+
+    private fun chipView(t: String, gold: Boolean): TextView = TextView(this).apply {
+        text = t; textSize = 10f; setTextColor(if (gold) th.gold else th.muted); maxLines = 1
+        setPadding(dp(8), dp(3), dp(8), dp(3))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(9).toFloat()
+            setColor(if (gold) A(th.gold, 0.10f) else A(th.text, 0.07f))
+            setStroke(dp(1), if (gold) A(th.gold, 0.40f) else A(th.text, 0.14f))
+        }
+    }
+
+    private fun fillCard(h: VH, e: Entry) {
+        val box = h.chips ?: return
+        box.removeAllViews()
+        val m = e.media
+        val labels = ArrayList<String>()
+        val hasRes = m != null && resLabel(m) != null
+        if (m != null) {
+            resLabel(m)?.let { labels.add(it) }
+            if (m.size > 0L) labels.add(fmtSize(m.size))
+        } else labels.addAll(e.sub.split(" \u00B7 "))
+        labels.forEachIndexed { i, t -> box.addView(chipView(t, hasRes && i == 0), lp(-2, -2).apply { setMargins(0, 0, dp(6), 0) }) }
+        val pb = h.prog ?: return
+        val pos = if (m != null) prefs.getLong(m.uri.toString(), 0L) else 0L
+        val pct = if (m != null && m.dur > 0 && pos > 0) (pos * 100 / m.dur).toInt().coerceIn(0, 100) else 0
+        pb.progress = pct
+        pb.visibility = if (pct > 0) View.VISIBLE else View.INVISIBLE
+    }
+
+    private fun roundBg(r: Int = 14) = GradientDrawable().apply {
+        cornerRadius = dp(r).toFloat()
         setColor(0xFF161616.toInt()); setStroke(dp(1), A(th.gold, 0.25f))
+    }
+
+    private fun durBadge(): TextView = TextView(this).apply {
+        textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE)
+        setPadding(dp(5), dp(1), dp(5), dp(1))
+        background = GradientDrawable().apply { cornerRadius = dp(6).toFloat(); setColor(0xB8000000.toInt()) }
     }
 
     private fun buildTile(): LinearLayout {
         val tile = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(12)) }
-        tile.addView(ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }, lp(-1, dp(96)))
-        tile.addView(TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfBody(); setPadding(dp(4), dp(8), dp(4), 0) })
-        tile.addView(TextView(this).apply { setTextColor(th.muted); textSize = 12f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(4), dp(2), dp(4), 0) })
+        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }
+        tile.addView(iv, lp(-1, dp(96)))
+        val t = TextView(this).apply { setTextColor(th.text); textSize = 14f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfBody(); setPadding(dp(4), dp(8), dp(4), 0) }
+        val s2 = TextView(this).apply { setTextColor(th.muted); textSize = 12f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(4), dp(2), dp(4), 0) }
+        tile.addView(t)
+        tile.addView(s2)
+        tile.tag = VH(iv, t, s2, null, null, null, null)
         return tile
     }
 
-    private fun buildRow(): LinearLayout {
-        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(12), dp(16), dp(12)) }
-        row.addView(ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(); clipToOutline = true }, lp(dp(104), dp(60)))
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(8), 0) }
-        col.addView(TextView(this).apply { setTextColor(th.text); textSize = 15f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfBody() })
-        col.addView(TextView(this).apply { setTextColor(th.muted); textSize = 12f; setPadding(0, dp(3), 0, 0); maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+    /** Small, compact row: thumbnail with duration badge, two-line title, one info line. */
+    private fun buildCompact(): LinearLayout {
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(7), dp(12), dp(7)) }
+        val box = FrameLayout(this)
+        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(10); clipToOutline = true }
+        box.addView(iv, FrameLayout.LayoutParams(-1, -1))
+        val dur = durBadge()
+        box.addView(dur, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.BOTTOM).apply { setMargins(0, 0, dp(3), dp(3)) })
+        row.addView(box, lp(dp(76), dp(46)))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(11), 0, dp(6), 0) }
+        val title = TextView(this).apply { setTextColor(th.text); textSize = 13f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfBody() }
+        val sub = TextView(this).apply { setTextColor(th.muted); textSize = 11f; setPadding(0, dp(2), 0, 0); maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        col.addView(title)
+        col.addView(sub)
         row.addView(col, lp(0, -2, 1f))
-        row.addView(TextView(this).apply { setTextColor(th.muted); textSize = 13f })
-        row.addView(ImageView(this).apply { setImageResource(R.drawable.ic_bars); setColorFilter(th.gold); visibility = View.GONE }, lp(dp(26), dp(26)))
+        val bars = ImageView(this).apply { setImageResource(R.drawable.ic_bars); setColorFilter(th.gold); visibility = View.GONE }
+        row.addView(bars, lp(dp(22), dp(22)))
+        row.tag = VH(iv, title, sub, dur, bars, null, null)
+        return row
+    }
+
+    /** Large card: big thumbnail, bold title, quality chips and a resume progress bar. */
+    private fun buildCard(): LinearLayout {
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(12), dp(14), dp(12)) }
+        val box = FrameLayout(this)
+        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = roundBg(16); clipToOutline = true }
+        box.addView(iv, FrameLayout.LayoutParams(-1, -1))
+        val dur = durBadge()
+        box.addView(dur, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.BOTTOM).apply { setMargins(0, 0, dp(6), dp(6)) })
+        row.addView(box, lp(dp(128), dp(82)))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(4), 0) }
+        val title = TextView(this).apply { setTextColor(th.text); textSize = 14.5f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfTitle() }
+        val chips = LinearLayout(this)
+        val prog = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(th.gold)
+            progressBackgroundTintList = ColorStateList.valueOf(A(th.text, 0.15f))
+        }
+        val unused = TextView(this)
+        col.addView(title)
+        col.addView(chips, lp(-2, -2).apply { topMargin = dp(7) })
+        col.addView(prog, lp(-1, dp(3)).apply { topMargin = dp(9) })
+        row.addView(col, lp(0, -2, 1f))
+        val bars = ImageView(this).apply { setImageResource(R.drawable.ic_bars); setColorFilter(th.gold); visibility = View.GONE }
+        row.addView(bars, lp(dp(22), dp(22)))
+        row.tag = VH(iv, title, unused, dur, bars, chips, prog)
         return row
     }
 
@@ -1188,17 +1374,26 @@ class MainActivity : Activity() {
         titleView = TextView(this).apply {
             setTextColor(th.text); textSize = 15f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; typeface = tfTitle(); readable(this)
         }
-        subLine = TextView(this).apply { setTextColor(th.label); textSize = 11f; letterSpacing = 0.08f; maxLines = 1; readable(this) }
-        tcol.addView(titleView); tcol.addView(subLine)
+        subLine = TextView(this).apply {
+            setTextColor(th.text); textSize = 10.5f; maxLines = 1; setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(A(th.text, 0.12f)); setStroke(dp(1), A(th.text, 0.20f)) }
+            visibility = View.GONE
+        }
+        decChip = TextView(this).apply {
+            textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(th.onGold); gravity = Gravity.CENTER
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(th.gold) }
+            setOnClickListener { safe { showDecoder() } }
+        }
+        val badges = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        badges.addView(decChip, lp(-2, -2).apply { setMargins(0, 0, dp(6), 0) })
+        badges.addView(subLine, lp(-2, -2))
+        tcol.addView(titleView)
+        tcol.addView(badges, lp(-2, -2).apply { topMargin = dp(6) })
         r1.addView(tcol, lp(0, -2, 1f))
         val cluster = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = lg(22); setPadding(dp(6), 0, dp(6), 0) }
         topIcons = LinearLayout(this)
         cluster.addView(topIcons)
-        decChip = TextView(this).apply {
-            textSize = 12f; typeface = Typeface.DEFAULT_BOLD; setTextColor(th.gold); gravity = Gravity.CENTER
-            setPadding(dp(8), 0, dp(8), 0); setOnClickListener { safe { showDecoder() } }
-        }
-        cluster.addView(decChip, lp(-2, dp(44)))
         moreBtn = ImageView(this).apply {
             setImageResource(R.drawable.ic_more); setColorFilter(th.text); setPadding(dp(10), dp(10), dp(10), dp(10))
             setOnClickListener { safe { toggleMorePanel() } }
@@ -1207,16 +1402,20 @@ class MainActivity : Activity() {
         r1.addView(cluster, lp(-2, dp(44)))
         topBar.addView(r1)
         quickRow = LinearLayout(this)
-        topBar.addView(quickRow, lp(-1, -2).apply { topMargin = dp(10) })
+        val quickScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER }
+        quickScroll.addView(quickRow)
+        topBar.addView(quickScroll, lp(-1, -2).apply { topMargin = dp(10) })
         playerLayer.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
         // More panel: opens at the TOP, right under the bar
         morePanelHost = FrameLayout(this).apply { visibility = View.GONE; setOnClickListener { visibility = View.GONE } }
-        morePanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; isClickable = true; setPadding(dp(12), dp(14), dp(12), dp(10))
-            background = LayerDrawable(arrayOf(GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(0xCC000000.toInt()) }, lg(26)))
+        morePanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(14), dp(14), dp(12)) }
+        moreScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false; isClickable = true
+            background = LayerDrawable(arrayOf(GradientDrawable().apply { cornerRadius = dp(28).toFloat(); setColor(0xE6101012.toInt()) }, lg(28)))
         }
-        morePanelHost.addView(morePanel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(10), 0, dp(10), 0) })
+        moreScroll.addView(morePanel, ViewGroup.LayoutParams(-1, -2))
+        morePanelHost.addView(moreScroll, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(10), 0, dp(10), 0) })
         playerLayer.addView(morePanelHost, FrameLayout.LayoutParams(-1, -1))
         buildBars()
 
@@ -1808,7 +2007,8 @@ class MainActivity : Activity() {
     private fun decMode() = sp.getInt("dec2", 1).coerceIn(0, 3)
 
     private fun updateSubLine() {
-        subLine.text = (if (videoW > 0) "${videoW} x ${videoH}   \u00B7   " else "") + decNames[decMode()]
+        subLine.text = if (videoW > 0) "${videoW}x${videoH}" else ""
+        subLine.visibility = if (videoW > 0) View.VISIBLE else View.GONE
         decChip.text = decNames[decMode()]
     }
 
